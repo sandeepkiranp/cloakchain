@@ -61,8 +61,8 @@ use cloakkchain_circuit_spend::{
 };
 use cloakkchain_circuit_wrap::{inner_vk_hash, WrapCircuit};
 use cloakkchain_lib::{
-    check_receipt, derive_coin_vpk, derive_enc_pk, derive_nullifier, derive_owner_pk, encrypt_tx, genesis_pk,
-    genesis_sk, scan_entry, Anchor, BoardEntry, Coin, CoinSignature, Fr, History, NonMembershipWitness, OwnerPk,
+    check_receipt, derive_enc_pk, derive_tag_key, derive_nullifier, derive_owner_pk, encrypt_tx, genesis_pk,
+    genesis_sk, scan_entry, Anchor, BoardEntry, Coin, Fr, History, NonMembershipWitness, OwnerPk,
     OwnerScalar, Transaction, EK_SALT,
 };
 
@@ -138,12 +138,12 @@ fn coin(seed: u8, value: u64, owner_pk: OwnerPk) -> Coin {
 
 /// Build a Transaction using X25519 note encryption derived from a
 /// per-transaction session key. Returns `(tx, session_key, recipient_enc_pks)`
-/// — pass to `encrypt_tx`, which signs the result. `vpks` and `anchor` go
+/// — pass to `encrypt_tx`, which tags each input. `tag_keys` and `anchor` go
 /// inside the ciphertext, never on the wire.
 fn make_tx(
     id: u64,
     sender_enc_sk: [u8; 32],
-    vpks: Vec<OwnerPk>,
+    tag_keys: Vec<Fr>,
     anchor: Anchor,
     outputs: &[(Coin, [u8; 32])], // (coin, recipient's X25519 enc_pk)
 ) -> (Transaction, [u8; 32], Vec<[u8; 32]>) {
@@ -164,7 +164,7 @@ fn make_tx(
         .enumerate()
         .map(|(i, (c, _))| cloakkchain_lib::build_note_enc(&session_key, i, c))
         .collect();
-    let tx = Transaction { id, output_commitments, note_encs, vpks, anchor, spend_proof: vec![] };
+    let tx = Transaction { id, output_commitments, note_encs, tag_keys, anchor, spend_proof: vec![] };
     (tx, session_key, recipient_enc_pks)
 }
 
@@ -397,7 +397,6 @@ impl Keys {
             previous: None,
             previous_proof: Some(SpendStepCircuit::dummy_wrap_proof()),
             input: 0,
-            vpk: None,
             occurrences: Vec::new(),
             vk_hash: None,
         };
@@ -628,7 +627,6 @@ struct Proven {
 /// A spend whose proof exists, as both the poster and its recipients see it.
 struct ProvenSpend {
     entry: BoardEntry,
-    tx: Transaction,
     proven: Proven,
 }
 
@@ -697,7 +695,7 @@ fn prove_spend(
         assert_eq!(parents.len(), inputs.len(), "one parent per input");
         let witness = |parent: &Parent| {
             let created_by = &parent.spend.proven.statement.public_values;
-            history.parent_witness(parent.slot, created_by, &parent.spend.tx.vpks, history.len())
+            history.parent_witness(parent.slot, created_by, history.len())
         };
         let circuit = SpendStepCircuit {
             core,
@@ -723,7 +721,7 @@ fn prove_spend(
     let (mut tx, session_key, recipients) = make_tx(
         stats.len() as u64,
         sender.enc_sk,
-        commitments.iter().map(|cm| derive_coin_vpk(&sender.sk_p, *cm)).collect(),
+        commitments.iter().map(|cm| derive_tag_key(&sender.sk_p, *cm)).collect(),
         statement.public_values.anchor.clone(),
         outputs,
     );
@@ -740,7 +738,7 @@ fn prove_spend(
         entry_bytes: bincode::serialize(&entry).map(|v| v.len()).ok(),
         peak_mem_kb,
     });
-    ProvenSpend { entry, tx, proven: Proven { statement, vk: vk.clone(), proof } }
+    ProvenSpend { entry, proven: Proven { statement, vk: vk.clone(), proof } }
 }
 
 /// Fold every occurrence in the windows of `parent`'s entry — one window per
@@ -757,7 +755,7 @@ fn fold_window(
     stats: &mut Vec<ProveStats>,
 ) -> (Proven, WrappedSpend) {
     let created_by = &parent.proven.statement.public_values;
-    let windows = history.parent_witness(slot, created_by, &parent.tx.vpks, history.len()).windows;
+    let windows = history.parent_witness(slot, created_by, history.len()).windows;
     let mut latest = parent.proven.clone();
     let mut wrapped = wrapped;
     for (input, window) in windows.iter().enumerate() {
@@ -771,7 +769,6 @@ fn fold_window(
                 previous: Some(latest.statement.clone()),
                 previous_proof: Some(wrapped.proof.clone()),
                 input,
-                vpk: Some(parent.tx.vpks[input]),
                 occurrences: batch.to_vec(),
                 vk_hash: Some(keys.fold_hash),
             };
@@ -859,7 +856,7 @@ fn copy_of_serial_number(nullifier: Fr, seed: u32) -> BoardEntry {
         key_encs: vec![[byte; 32]],
         nullifiers: vec![nullifier],
         output_commitments: vec![Fr::from(999u64 + seed as u64)],
-        signatures: vec![CoinSignature { c: Fr::from(seed as u64 + 1), s: OwnerScalar::from(seed as u64 + 1) }],
+        tags: vec![Fr::from(seed as u64 + 1)],
     }
 }
 
@@ -902,7 +899,7 @@ fn run_prove(copies: u32) {
     // Alice spends 1-in-2-out — 40 to Bob, 60 change to herself
     // =========================================================================
     println!("\n--- Alice spends to Bob (40) + change back to herself (60), anchored at the current state ---");
-    println!("  Proving: Alice owns the input coin, its serial number is absent at her anchor, value conservation holds (100 in = 40 + 60 out), and the mint under her anchor is genuine: its anchor is real, its signature valid, and its window clean.");
+    println!("  Proving: Alice owns the input coin, its serial number is absent at her anchor, value conservation holds (100 in = 40 + 60 out), and the mint under her anchor is genuine: its anchor is real, its tag valid, and its window clean.");
     let bob_coin = coin(0xB1, 40, bob.pk_p);
     let change_coin = coin(0xB2, 60, alice.pk_p);
     let alice_spend = prove_spend(
@@ -941,7 +938,7 @@ fn run_prove(copies: u32) {
     // Bob folds the copies, then spends his 40 units to Carol
     // =========================================================================
     println!("\n--- Bob folds the copies in Alice's window into her spend's statement, {FOLD_BATCH} per fold ---");
-    println!("  Proving, per fold: the previous proof verifies, its statement carries over unchanged, and every copy in the batch is harmless (its signature fails under Alice's per-coin key).");
+    println!("  Proving, per fold: the previous proof verifies, its statement carries over unchanged, and every copy in the batch is harmless (its tag fails under Alice's tag key).");
     let (latest_alice, wrapped_latest) = fold_window(&keys, &history, &alice_spend, alice_slot, wrapped_alice, &mut stats);
 
     println!("\n--- Slot {}: Bob spends his 40 units to Carol ---", history.len());
