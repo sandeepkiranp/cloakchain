@@ -37,7 +37,7 @@ mod field_serde {
         T::deserialize_compressed(&bytes[..]).map_err(serde::de::Error::custom)
     }
 }
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
 
 pub mod poseidon_params;
@@ -165,126 +165,37 @@ pub fn derive_nullifier(coin_commitment: Fr, sk: &OwnerScalar) -> Fr {
     poseidon_hash(&[coin_commitment, fold_owner_scalar(sk)])
 }
 
-// ---- Per-coin signing keys -------------------------------------------------
+// ---- Per-coin tag keys -------------------------------------------------------
 //
 // A serial number is public and deterministic, so anyone can copy it into
 // their own transaction. Accumulator insertion can't be gated on validity
 // without exposing which transactions are carriers (see `History`), so
 // genuine occurrences are instead told apart from copies *after* the fact: a
-// real spend carries a signature under a key only the coin's owner can derive.
+// real spend carries a tag `τ = PRF_tk(SN ‖ H(O))` under a tag key `tk` that
+// only the coin's owner can derive, and that only the owner and the coin's
+// next recipient ever learn (it travels inside the ciphertext).
 //
-// `vsk = PRF_sk(cm, "sig")`, `vpk = vsk·G` on the same curve as owner keys, so
-// the circuit reuses its existing scalar-mult gadget. Every spend of one coin
-// has the same `vpk`, which is what makes two validly-signed spends a provable
-// double-spend. `vpk` never appears publicly: it travels only inside the
-// ciphertext and, as a hash, in the spend proof's public inputs.
+// `tk = PRF_sk(cm, "tag")`, so every spend of one coin is tagged under the same
+// key, which is what makes two validly-tagged spends of different outputs a
+// provable double-spend. A copy of the whole entry `(SN, H(O), τ)` is the same
+// spend; a copy of `SN` alone, or with a made-up `τ`, fails the tag check and is
+// junk. The PRF is Poseidon, like every other PRF here.
 
-/// Domain separator for [`derive_coin_signing_key`]: keeps it unrelated to
+/// Domain separator for [`derive_tag_key`]: keeps it unrelated to
 /// [`derive_nullifier`], which hashes the same `(cm, fold(sk))` pair.
-pub const SIG_KEY_DOMAIN: u64 = u64::from_be_bytes(*b"CLOAKVSK");
-/// Domain separator for [`signature_challenge`].
-pub const SIG_CHALLENGE_DOMAIN: u64 = u64::from_be_bytes(*b"CLOAKSIG");
-/// Bits in `CoinSignature.s`'s low limb — see [`CoinSignature::s_limbs`].
-pub const SIG_S_LO_BITS: usize = 376;
+pub const TAG_KEY_DOMAIN: u64 = u64::from_be_bytes(*b"CLOAKTGK");
+/// Domain separator for [`coin_tag`].
+pub const TAG_DOMAIN: u64 = u64::from_be_bytes(*b"CLOAKTAG");
 
-/// `vsk` as an `Fr` element, the Poseidon output's native form. The circuit
-/// feeds its canonical bits directly to scalar-mult, which is why this isn't
-/// reduced here: `G` has prime order `OwnerScalar::MODULUS`, so the integer
-/// and its reduction ([`scalar_from_fr`]) give the same point.
-pub fn derive_coin_signing_key(sk: &OwnerScalar, coin_commitment: Fr) -> Fr {
-    poseidon_hash(&[Fr::from(SIG_KEY_DOMAIN), coin_commitment, fold_owner_scalar(sk)])
+/// The tag key of the coin with commitment `coin_commitment`, held by `sk`.
+pub fn derive_tag_key(sk: &OwnerScalar, coin_commitment: Fr) -> Fr {
+    poseidon_hash(&[Fr::from(TAG_KEY_DOMAIN), coin_commitment, fold_owner_scalar(sk)])
 }
 
-/// Reduce an `Fr` element's canonical integer into the scalar field — the
-/// two are genuinely different fields, see the `OwnerScalar` doc comment.
-fn scalar_from_fr(x: &Fr) -> OwnerScalar {
-    OwnerScalar::from_le_bytes_mod_order(&x.into_bigint().to_bytes_le())
-}
-
-/// The per-coin verification key `vpk = vsk·G`.
-pub fn derive_coin_vpk(sk: &OwnerScalar, coin_commitment: Fr) -> OwnerPk {
-    derive_owner_pk(&scalar_from_fr(&derive_coin_signing_key(sk, coin_commitment)))
-}
-
-/// `H(vpk)` — the only form of `vpk` in a spend proof's public inputs.
-pub fn hash_vpk(vpk: &OwnerPk) -> Fr {
-    let (x, y) = owner_pk_to_field_pair(vpk);
-    poseidon_hash(&[x, y])
-}
-
-/// The message a coin signature covers: `H(SN, H(O), ct_commitment)`.
-/// Covering the ciphertext is what stops a copier reusing a real `σ` next to
-/// their own payload.
-pub fn signature_message(nullifier: Fr, outputs_hash: Fr, ciphertext_commitment: Fr) -> Fr {
-    poseidon_hash(&[nullifier, outputs_hash, ciphertext_commitment])
-}
-
-/// The Schnorr challenge `H(R, vpk, msg)`.
-pub fn signature_challenge(r: &OwnerPk, vpk: &OwnerPk, msg: Fr) -> Fr {
-    let (rx, ry) = owner_pk_to_field_pair(r);
-    let (vx, vy) = owner_pk_to_field_pair(vpk);
-    poseidon_hash(&[Fr::from(SIG_CHALLENGE_DOMAIN), rx, ry, vx, vy, msg])
-}
-
-/// A Schnorr signature in challenge form, `σ = (c, s)`, verified as
-/// `c == H(s·G − c·vpk, vpk, msg)`. Challenge form matters: `σ` holds no curve
-/// point, so a junk occurrence's `σ` can't fail to parse and verification is a
-/// total function — the window check in `circuit-spend` must evaluate to
-/// `false` on junk, never become unsatisfiable.
-///
-/// `s` is posted as one scalar rather than as its two limbs: limbs are
-/// half-empty field elements, which would make carriers recognizable on the
-/// wire. Limbs exist only where `s` enters an `Fr`-native hash.
-///
-/// The all-zero default fills a history leaf's unused input slots.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, CanonicalSerialize, CanonicalDeserialize)]
-pub struct CoinSignature {
-    #[serde(with = "field_serde")]
-    pub c: Fr,
-    #[serde(with = "field_serde")]
-    pub s: OwnerScalar,
-}
-
-impl CoinSignature {
-    /// `s` split at [`SIG_S_LO_BITS`] into two native `Fr` limbs, each well
-    /// under `Fr`'s capacity, so that `s` can be hashed without reducing it.
-    pub fn s_limbs(&self) -> (Fr, Fr) {
-        let bits = self.s.into_bigint().to_bits_le();
-        (bits_le_to_fr(&bits[..SIG_S_LO_BITS]), bits_le_to_fr(&bits[SIG_S_LO_BITS..]))
-    }
-}
-
-/// Derive the signing nonce from `(vsk, msg)`. Deterministic, so re-signing
-/// can't reuse a nonce across messages, and drawn from 1024 bits before
-/// reducing: a nonce merely biased mod a 753-bit order leaks `vsk` to lattice
-/// attacks across signatures, so a single 256- or 512-bit digest isn't enough.
-fn signature_nonce(vsk: &Fr, msg: Fr) -> OwnerScalar {
-    let mut wide = Vec::with_capacity(128);
-    for counter in 0u8..2 {
-        let mut h = Sha512::new();
-        h.update(b"CLOAKNCE");
-        h.update([counter]);
-        h.update(vsk.into_bigint().to_bytes_le());
-        h.update(msg.into_bigint().to_bytes_le());
-        wide.extend_from_slice(&h.finalize());
-    }
-    OwnerScalar::from_le_bytes_mod_order(&wide)
-}
-
-/// Sign `msg` under the per-coin key `vsk`. Must run last when building an
-/// entry: the proof goes inside the ciphertext and the ciphertext is under the
-/// signature, so the proof can't take `σ` as an input.
-pub fn sign_coin_message(vsk: &Fr, msg: Fr) -> CoinSignature {
-    let x = scalar_from_fr(vsk);
-    let k = signature_nonce(vsk, msg);
-    let c = signature_challenge(&derive_owner_pk(&k), &derive_owner_pk(&x), msg);
-    CoinSignature { c, s: k + scalar_from_fr(&c) * x }
-}
-
-/// Total on every `σ`: junk simply returns `false`.
-pub fn verify_coin_signature(vpk: &OwnerPk, msg: Fr, sig: &CoinSignature) -> bool {
-    let r = ark_mnt6_753::G1Projective::generator() * sig.s - vpk.into_group() * scalar_from_fr(&sig.c);
-    signature_challenge(&r.into_affine(), vpk, msg) == sig.c
+/// The tag `PRF_tk(SN ‖ H(O))` a spend of serial number `nullifier` creating
+/// the outputs `H(O)` carries under the tag key `tag_key`.
+pub fn coin_tag(tag_key: Fr, nullifier: Fr, outputs_hash: Fr) -> Fr {
+    poseidon_hash(&[Fr::from(TAG_DOMAIN), tag_key, nullifier, outputs_hash])
 }
 
 /// A coin: value `v`, owner public key `pk`, plus masking randomness `r`.
@@ -310,7 +221,7 @@ impl Coin {
 
 /// Input coins a spend may consume. Fixed per deployment, since it sets the
 /// shape of every history leaf (see [`LeafOpening`]); the `two-inputs` feature
-/// raises it from 1 to 2. Every input needs its own serial number, signature
+/// raises it from 1 to 2. Every input needs its own serial number, tag
 /// and window, so each one costs the next spender a full set of parent checks.
 #[cfg(not(feature = "two-inputs"))]
 pub const MAX_INPUTS: usize = 1;
@@ -331,7 +242,7 @@ pub const MAX_INPUTS: usize = 2;
 /// transaction already holds the real input `Coin`s, so `encrypt_tx` takes them
 /// as a direct parameter instead of reading them back out of a stored field.
 ///
-/// `vpks` and `anchor` stay inside the ciphertext so that nothing posted
+/// `tag_keys` and `anchor` stay inside the ciphertext so that nothing posted
 /// can be matched against real roots or linked between spends — see
 /// `BoardEntry`. A recipient checks both in [`check_receipt`].
 ///
@@ -344,9 +255,11 @@ pub struct Transaction {
     pub output_commitments: Vec<Fr>,
     /// `note_encs[i]` = `encrypt(output_coin_i, pair_key(sender, recipient_i))`.
     pub note_encs: Vec<Vec<u8>>,
-    /// Each input coin's per-coin key, see [`derive_coin_vpk`], in input order.
+    /// Each input coin's tag key, see [`derive_tag_key`], in input order. Only
+    /// the recipient learns these: they let it check the tags of this entry and
+    /// of every copy of its serial numbers.
     #[serde(with = "field_serde")]
-    pub vpks: Vec<OwnerPk>,
+    pub tag_keys: Vec<Fr>,
     /// The history state this transaction's proof is checked against.
     pub anchor: Anchor,
     pub spend_proof: Vec<u8>,
@@ -441,7 +354,7 @@ fn wrapping_key(shared: &[u8; 32]) -> [u8; 32] {
 /// `key_enc` per recipient (indistinguishable from random), plus one ephemeral
 /// X25519 public key `ek_pk` (also looks like 32 random bytes on Curve25519),
 /// plus the **public** commitments this entry's transaction creates, plus the
-/// signature that distinguishes a real spend from a copy of its nullifier.
+/// tag that distinguishes a real spend from a copy of its nullifier.
 ///
 /// `output_commitments` is public (not only inside `ciphertext`) so that a
 /// spend can prove `coin_commitment ∈ entry.output_commitments` directly,
@@ -471,11 +384,11 @@ pub struct BoardEntry {
     /// `tx.output_commitments` — public, see the struct doc comment above.
     #[serde(with = "field_serde")]
     pub output_commitments: Vec<Fr>,
-    /// `signatures[i]` is `σ` over `signature_message(nullifiers[i],
-    /// H(output_commitments), entry_ciphertext_commitment(self))`, under input
-    /// `i`'s `vpk`. Each input signs separately because each input's copies
-    /// are judged under its own key.
-    pub signatures: Vec<CoinSignature>,
+    /// `tags[i]` is `coin_tag(tk_i, nullifiers[i], H(output_commitments))`,
+    /// under input `i`'s tag key. Each input is tagged separately because each
+    /// input's copies are judged under its own key.
+    #[serde(with = "field_serde")]
+    pub tags: Vec<Fr>,
 }
 
 impl BoardEntry {
@@ -483,13 +396,8 @@ impl BoardEntry {
         poseidon_hash(&self.output_commitments)
     }
 
-    /// The message `signatures[i]` must verify over.
-    pub fn signature_message(&self, i: usize) -> Fr {
-        signature_message(self.nullifiers[i], self.outputs_hash(), entry_ciphertext_commitment(self))
-    }
-
     /// The inputs a wallet replays from this entry, whatever was posted: at
-    /// most [`MAX_INPUTS`], in order, and a missing signature reads as the
+    /// most [`MAX_INPUTS`], in order, and a missing tag reads as the
     /// all-zero junk one. Total, since every host transaction gets replayed and
     /// none may stall a wallet. Anything past `MAX_INPUTS` is simply not part
     /// of the board.
@@ -498,27 +406,28 @@ impl BoardEntry {
             .iter()
             .take(MAX_INPUTS)
             .enumerate()
-            .map(|(i, sn)| PostedInput { nullifier: *sn, signature: self.signatures.get(i).cloned().unwrap_or_default() })
+            .map(|(i, sn)| PostedInput { nullifier: *sn, tag: self.tags.get(i).copied().unwrap_or_default() })
             .collect()
     }
 }
 
-/// One input as it appears on the board: a serial number and the signature
+/// One input as it appears on the board: a serial number and the tag
 /// claiming it. Either can be anyone's junk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, CanonicalSerialize, CanonicalDeserialize)]
 pub struct PostedInput {
     #[serde(with = "field_serde")]
     pub nullifier: Fr,
-    pub signature: CoinSignature,
+    #[serde(with = "field_serde")]
+    pub tag: Fr,
 }
 
 /// Encrypt `tx` for the given `recipient_pks` (X25519 encryption keys — a
-/// separate keyspace from coin-ownership `OwnerPk`s) and `session_key`, then
-/// sign the result. Pass the same `session_key` when re-encrypting after
+/// separate keyspace from coin-ownership `OwnerPk`s) and `session_key`, and
+/// tag each input. Pass the same `session_key` when re-encrypting after
 /// attaching a spend proof — the deterministic `ek_sk` ensures `ek_pk` and
-/// `key_encs` are unchanged. The signatures do change, since they cover the
-/// ciphertext; signing here, last, is what avoids any circularity with the
-/// proof inside it. One signature per input coin, under that coin's key.
+/// `key_encs` are unchanged. The tags cover only the serial number and the
+/// outputs, so they don't change either. One tag per input coin, under that
+/// coin's tag key.
 pub fn encrypt_tx(
     tx: &Transaction,
     input_commitments: &[Fr],
@@ -526,7 +435,7 @@ pub fn encrypt_tx(
     recipient_pks: &[[u8; 32]],
     session_key: [u8; 32],
 ) -> BoardEntry {
-    debug_assert!(input_commitments.iter().map(|cm| derive_coin_vpk(sender_sk, *cm)).eq(tx.vpks.iter().copied()));
+    debug_assert!(input_commitments.iter().map(|cm| derive_tag_key(sender_sk, *cm)).eq(tx.tag_keys.iter().copied()));
 
     // Derive the ephemeral key from the session key (deterministic).
     let ek_sk = ek_secret(&session_key);
@@ -551,15 +460,11 @@ pub fn encrypt_tx(
     }).collect();
 
     let outputs_hash = poseidon_hash(&tx.output_commitments);
-    let ct_commitment = ciphertext_commitment(&ciphertext, &ek_pk, &key_encs);
     let nullifiers: Vec<Fr> = input_commitments.iter().map(|cm| derive_nullifier(*cm, sender_sk)).collect();
-    let signatures = input_commitments
+    let tags = input_commitments
         .iter()
         .zip(&nullifiers)
-        .map(|(cm, sn)| {
-            let msg = signature_message(*sn, outputs_hash, ct_commitment);
-            sign_coin_message(&derive_coin_signing_key(sender_sk, *cm), msg)
-        })
+        .map(|(cm, sn)| coin_tag(derive_tag_key(sender_sk, *cm), *sn, outputs_hash))
         .collect();
 
     BoardEntry {
@@ -568,7 +473,7 @@ pub fn encrypt_tx(
         key_encs,
         nullifiers,
         output_commitments: tx.output_commitments.clone(),
-        signatures,
+        tags,
     }
 }
 
@@ -664,13 +569,13 @@ pub fn decrypt_note(session_key: &[u8; 32], index: usize, note_enc: &[u8]) -> Op
 pub const TREE_DEPTH: usize = 32;
 
 /// The preimage of a history leaf `t`: `H(slot, ct_commitment, H(O),
-/// (SN_i, σ_i) for i < MAX_INPUTS, R_{t-1}, A_{t-1})`, with unused input slots
+/// (SN_i, τ_i) for i < MAX_INPUTS, R_{t-1}, A_{t-1})`, with unused input slots
 /// all zero. Including the slot index prevents permuting entries while keeping
 /// a valid root. Including the preceding roots is what lets a later spend
 /// prove, against its own anchor, that a parent's claimed anchor is real and
 /// what the parent's windows looked like.
 ///
-/// A zero-padded slot hashes like a posted input `(0, σ = 0)`, so two entries
+/// A zero-padded slot hashes like a posted input `(0, τ = 0)`, so two entries
 /// can share a leaf. That's harmless: the leaf is still fixed by the board, and
 /// a spend reads a zero serial number as "no input here" (see `check_parent`),
 /// which no real coin can have.
@@ -718,9 +623,8 @@ impl LeafOpening {
     pub fn hash(&self) -> Fr {
         let mut preimage = vec![Fr::from(self.slot), self.ciphertext_commitment, self.outputs_hash];
         for i in 0..MAX_INPUTS {
-            let signature = self.inputs.get(i).map(|input| input.signature.clone()).unwrap_or_default();
-            let (s_lo, s_hi) = signature.s_limbs();
-            preimage.extend([self.nullifier(i), signature.c, s_lo, s_hi]);
+            let tag = self.inputs.get(i).map_or(Fr::from(0u64), |input| input.tag);
+            preimage.extend([self.nullifier(i), tag]);
         }
         preimage.extend([self.prev_board_root, self.prev_nullifier_root]);
         poseidon_hash(&preimage)
@@ -728,11 +632,7 @@ impl LeafOpening {
 
     /// Input `i`'s link in its serial number's occurrence chain.
     pub fn occurrence(&self, i: usize) -> Occurrence {
-        Occurrence {
-            outputs_hash: self.outputs_hash,
-            ciphertext_commitment: self.ciphertext_commitment,
-            signature: self.inputs[i].signature.clone(),
-        }
+        Occurrence { outputs_hash: self.outputs_hash, tag: self.inputs[i].tag }
     }
 
     /// The links this entry adds to `nullifier`'s chain, one per input posting
@@ -741,9 +641,9 @@ impl LeafOpening {
         (0..self.inputs.len()).filter(move |&i| self.inputs[i].nullifier == nullifier).map(|i| self.occurrence(i))
     }
 
-    /// Does input `i`'s `σ` verify as this entry's signature under `vpk`?
-    pub fn signature_valid(&self, i: usize, vpk: &OwnerPk) -> bool {
-        self.occurrence(i).signature_valid(self.inputs[i].nullifier, vpk)
+    /// Is input `i`'s `τ` this entry's tag under `tag_key`?
+    pub fn tag_valid(&self, i: usize, tag_key: Fr) -> bool {
+        self.occurrence(i).tag_valid(self.inputs[i].nullifier, tag_key)
     }
 }
 
@@ -916,7 +816,7 @@ impl IncrementalTree {
 // A nullifier can occur more than once, because anyone can copy one, and
 // wallets can't tell a copy from a spend while replaying. So instead of being
 // a no-op, re-inserting extends a per-nullifier hash chain held in the leaf:
-// `occ = H(occ_prev, H(O), ct_commitment, σ)`. The next spender opens that
+// `occ = H(occ_prev, H(O), τ)`. The next spender opens that
 // chain to prove every occurrence in its parent's window was harmless.
 //
 // Ordering is over `Fr`'s canonical integer representative (`Fr: Ord`,
@@ -960,29 +860,26 @@ pub struct Occurrence {
     #[serde(with = "field_serde")]
     pub outputs_hash: Fr,
     #[serde(with = "field_serde")]
-    pub ciphertext_commitment: Fr,
-    pub signature: CoinSignature,
+    pub tag: Fr,
 }
 
 impl Occurrence {
-    /// The next chain head: `H(occ_prev, H(O), ct_commitment, σ)`.
+    /// The next chain head: `H(occ_prev, H(O), τ)`.
     pub fn link(&self, occ_prev: Fr) -> Fr {
-        let (s_lo, s_hi) = self.signature.s_limbs();
-        poseidon_hash(&[occ_prev, self.outputs_hash, self.ciphertext_commitment, self.signature.c, s_lo, s_hi])
+        poseidon_hash(&[occ_prev, self.outputs_hash, self.tag])
     }
 
-    pub fn signature_valid(&self, nullifier: Fr, vpk: &OwnerPk) -> bool {
-        let msg = signature_message(nullifier, self.outputs_hash, self.ciphertext_commitment);
-        verify_coin_signature(vpk, msg, &self.signature)
+    pub fn tag_valid(&self, nullifier: Fr, tag_key: Fr) -> bool {
+        self.tag == coin_tag(tag_key, nullifier, self.outputs_hash)
     }
 
-    /// Can this occurrence coexist with a spend of `outputs_hash` under `vpk`?
-    /// Yes if it's the same spend (this includes an honest re-prove, whose
-    /// ciphertext differs) or if it's junk. A valid signature over *different*
-    /// outputs is a double-spend. The one rule behind both [`check_receipt`]
-    /// and [`check_window`].
-    pub fn is_harmless(&self, nullifier: Fr, vpk: &OwnerPk, outputs_hash: Fr) -> bool {
-        self.outputs_hash == outputs_hash || !self.signature_valid(nullifier, vpk)
+    /// Can this occurrence coexist with a spend of `outputs_hash` under
+    /// `tag_key`? Yes if it's the same spend (a full copy of the entry, or an
+    /// honest re-post) or if it's junk. A valid tag over *different* outputs is
+    /// a double-spend. The one rule behind both [`check_receipt`] and
+    /// [`check_window`].
+    pub fn is_harmless(&self, nullifier: Fr, tag_key: Fr, outputs_hash: Fr) -> bool {
+        self.outputs_hash == outputs_hash || !self.tag_valid(nullifier, tag_key)
     }
 }
 
@@ -1042,14 +939,14 @@ pub fn verify_occurrences(root: Fr, target: Fr, witness: &WindowWitness) -> bool
 /// that anchor and the parent's slot. In-circuit, the occurrences are checked
 /// one recursive "fold" step at a time (see `circuit-spend`), so copies cost
 /// their victim proving time but can't make a coin unspendable.
-pub fn check_window(root: Fr, nullifier: Fr, vpk: &OwnerPk, outputs_hash: Fr, witness: &WindowWitness) -> bool {
+pub fn check_window(root: Fr, nullifier: Fr, tag_key: Fr, outputs_hash: Fr, witness: &WindowWitness) -> bool {
     if witness.occurrences.is_empty() {
         witness.leaf.value < nullifier
             && nullifier < witness.leaf.next_value
             && compute_root_from_path(witness.leaf.hash(), witness.leaf_index as usize, &witness.sibling_path) == root
     } else {
         verify_occurrences(root, nullifier, witness)
-            && witness.occurrences.iter().all(|o| o.is_harmless(nullifier, vpk, outputs_hash))
+            && witness.occurrences.iter().all(|o| o.is_harmless(nullifier, tag_key, outputs_hash))
     }
 }
 
@@ -1329,21 +1226,13 @@ impl History {
     }
 
     /// Everything a spend anchored at `size` needs to show about the parent
-    /// entry at `parent_slot`, whose inputs have keys `vpks` — see
-    /// [`ParentWitness`].
-    pub fn parent_witness(
-        &self,
-        parent_slot: usize,
-        public_values: &SpendPublicValues,
-        vpks: &[OwnerPk],
-        size: usize,
-    ) -> ParentWitness {
+    /// entry at `parent_slot` — see [`ParentWitness`].
+    pub fn parent_witness(&self, parent_slot: usize, public_values: &SpendPublicValues, size: usize) -> ParentWitness {
         let leaf = self.openings[parent_slot].clone();
         let anchor_slot = public_values.anchor.size as usize;
         let before = self.nullifier_tree_at(parent_slot);
         ParentWitness {
             public_values: public_values.clone(),
-            vpks: vpks.to_vec(),
             windows: leaf.inputs.iter().map(|input| before.prove_window(input.nullifier)).collect(),
             leaf,
             leaf_path: self.board_path(parent_slot, size),
@@ -1375,11 +1264,12 @@ impl Default for History {
 ///
 /// The spender's public key is intentionally NOT included. A nullifier
 /// reveals nothing about spender identity: it's a one-way hash, useful only for
-/// equality-checking. `vpk_hashes` are what tie each `vsk` to its coin, so a
-/// spender can't hand a recipient a fake `vpk` under which their double-spend
-/// would pass for junk.
+/// equality-checking. `tag_keys` are proven to be each coin's own tag key, so
+/// a spender can't hand a recipient a fake key under which their double-spend
+/// would pass for junk. They are only ever seen by the recipient: the statement
+/// travels inside the ciphertext.
 ///
-/// `nullifiers` and `vpk_hashes` list the real inputs only, one each, in input
+/// `nullifiers` and `tag_keys` list the real inputs only, one each, in input
 /// order; proofs pad them with zeros.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, CanonicalSerialize, CanonicalDeserialize)]
 pub struct SpendPublicValues {
@@ -1389,7 +1279,7 @@ pub struct SpendPublicValues {
     #[serde(with = "field_serde")]
     pub nullifiers: Vec<Fr>,
     #[serde(with = "field_serde")]
-    pub vpk_hashes: Vec<Fr>,
+    pub tag_keys: Vec<Fr>,
 }
 
 impl SpendPublicValues {
@@ -1403,7 +1293,7 @@ impl SpendPublicValues {
 /// The recipient's off-circuit acceptance check for the carrier at `slot`,
 /// whose decrypted transaction is `tx`, against the recipient's own replay.
 /// The proof is checked against the anchor state; freshness against the board
-/// up to the carrier's inclusion. The first validly signed spend wins.
+/// up to the carrier's inclusion. The first validly tagged spend wins.
 ///
 /// `verify_proof` stands in for verifying `tx.spend_proof`, whose verifying
 /// keys live in the circuit crates that depend on this one.
@@ -1427,7 +1317,7 @@ pub fn check_receipt(
         return Err("anchor is not a real state preceding the carrier");
     }
 
-    if opening.inputs.is_empty() || tx.vpks.len() != opening.inputs.len() {
+    if opening.inputs.is_empty() || tx.tag_keys.len() != opening.inputs.len() {
         return Err("carrier must have one key per posted input");
     }
 
@@ -1435,7 +1325,7 @@ pub fn check_receipt(
         output_commitments: entry.output_commitments.clone(),
         anchor: tx.anchor.clone(),
         nullifiers: opening.inputs.iter().map(|input| input.nullifier).collect(),
-        vpk_hashes: tx.vpks.iter().map(hash_vpk).collect(),
+        tag_keys: tx.tag_keys.clone(),
     };
     if !verify_proof(&public_values, &tx.spend_proof) {
         return Err("spend proof does not verify");
@@ -1443,13 +1333,13 @@ pub fn check_receipt(
 
     // Every input must stand: one input's double-spend spoils the whole
     // carrier, since its outputs count that input's value.
-    for (i, (input, vpk)) in opening.inputs.iter().zip(&tx.vpks).enumerate() {
-        if !opening.signature_valid(i, vpk) {
-            return Err("carrier's signature does not verify under its vpk");
+    for (i, (input, &tag_key)) in opening.inputs.iter().zip(&tx.tag_keys).enumerate() {
+        if !opening.tag_valid(i, tag_key) {
+            return Err("carrier's tag does not verify under its tag key");
         }
         let window = history.occurrences_between(input.nullifier, size, slot);
-        if window.iter().any(|o| !o.is_harmless(input.nullifier, vpk, opening.outputs_hash)) {
-            return Err("double-spend: a validly signed spend of different outputs came first");
+        if window.iter().any(|o| !o.is_harmless(input.nullifier, tag_key, opening.outputs_hash)) {
+            return Err("double-spend: a validly tagged spend of different outputs came first");
         }
     }
 
@@ -1465,9 +1355,6 @@ pub struct ParentWitness {
     /// The parent proof's public values. Stands in for its recursive
     /// verification, which is `circuit-spend`'s job.
     pub public_values: SpendPublicValues,
-    /// One per parent input, in input order.
-    #[serde(with = "field_serde")]
-    pub vpks: Vec<OwnerPk>,
     pub leaf: LeafOpening,
     #[serde(with = "field_serde")]
     pub leaf_path: Vec<Fr>,
@@ -1561,7 +1448,7 @@ pub fn check_spend(
         output_commitments: output_commitments.to_vec(),
         anchor: anchor.clone(),
         nullifiers,
-        vpk_hashes: commitments.iter().map(|cm| hash_vpk(&derive_coin_vpk(sk, *cm))).collect(),
+        tag_keys: commitments.iter().map(|cm| derive_tag_key(sk, *cm)).collect(),
     })
 }
 
@@ -1609,18 +1496,16 @@ fn check_parent(parent: &ParentWitness, commitment: Fr, anchor: &Anchor) -> Resu
     // Each of the parent's inputs must stand, as in `check_receipt`. A zero
     // serial number marks an unused slot: no real coin has one.
     for i in (0..leaf.inputs.len()).filter(|&i| leaf.inputs[i].nullifier != Fr::from(0u64)) {
-        let (Some(vpk), Some(window)) = (parent.vpks.get(i), parent.windows.get(i)) else {
-            return Err("parent witness needs one key and one window per parent input");
+        let (Some(&tag_key), Some(window)) = (pv.tag_keys.get(i), parent.windows.get(i)) else {
+            return Err("parent needs one tag key and one window per parent input");
         };
-        // Without this binding a dishonest parent could post a broken signature
+        // The tag key comes from the parent's proof, which derives it from the
+        // coin. Without that binding a dishonest parent could post a broken tag
         // so that its spend looks like junk, then double-spend the coin.
-        if pv.vpk_hashes.get(i) != Some(&hash_vpk(vpk)) {
-            return Err("parent's vpk does not match its proof");
+        if !leaf.tag_valid(i, tag_key) {
+            return Err("parent's tag does not verify");
         }
-        if !leaf.signature_valid(i, vpk) {
-            return Err("parent's signature does not verify");
-        }
-        if !check_window(leaf.prev_nullifier_root, leaf.inputs[i].nullifier, vpk, leaf.outputs_hash, window) {
+        if !check_window(leaf.prev_nullifier_root, leaf.inputs[i].nullifier, tag_key, leaf.outputs_hash, window) {
             return Err("parent's window is not clean");
         }
     }
@@ -1713,7 +1598,7 @@ mod tests {
             id,
             note_encs: outputs.iter().enumerate().map(|(i, c)| build_note_enc(&session_key, i, c)).collect(),
             output_commitments,
-            vpks: commitments.iter().map(|cm| derive_coin_vpk(&sk, *cm)).collect(),
+            tag_keys: commitments.iter().map(|cm| derive_tag_key(&sk, *cm)).collect(),
             anchor,
             spend_proof: pv.encode(),
         };
@@ -1722,7 +1607,7 @@ mod tests {
     }
 
     /// A third party's copy of `nullifier`: arbitrary everything else, and a
-    /// signature that's just junk. Needs no secrets at all.
+    /// tag that's just junk. Needs no secrets at all.
     fn junk_copy(nullifier: Fr, seed: u8) -> BoardEntry {
         BoardEntry {
             ciphertext: vec![seed; 40],
@@ -1730,7 +1615,7 @@ mod tests {
             key_encs: vec![[seed; 32]],
             nullifiers: vec![nullifier],
             output_commitments: vec![Fr::from(seed as u64)],
-            signatures: vec![CoinSignature { c: Fr::from(seed as u64), s: OwnerScalar::from(seed as u64) }],
+            tags: vec![Fr::from(seed as u64)],
         }
     }
 
@@ -1766,7 +1651,7 @@ mod tests {
 
     impl World {
         fn parent_is_genesis(&self, anchor_size: usize) -> ParentWitness {
-            self.history.parent_witness(0, &self.genesis.pv, &self.genesis.tx.vpks, anchor_size)
+            self.history.parent_witness(0, &self.genesis.pv, anchor_size)
         }
 
         /// Alice spends her coin to `output`, anchored at `anchor_size`.
@@ -1788,94 +1673,52 @@ mod tests {
         fn bob_spends_onward(&self, slot: usize, carrier: &Spend) -> Result<Spend, &'static str> {
             let (bob_sk, _) = owner_party(2);
             let size = self.history.len();
-            let parent = self.history.parent_witness(slot, &carrier.pv, &carrier.tx.vpks, size);
+            let parent = self.history.parent_witness(slot, &carrier.pv, size);
             spend(&self.history, bob_sk, &self.bob_coin, std::slice::from_ref(&self.carol_coin), size, Some(&parent), 100)
         }
     }
 
-    // ---- signatures ---------------------------------------------------------
+    // ---- tags ---------------------------------------------------------------
 
     #[test]
-    fn signature_verifies_only_for_its_key_and_message() {
-        let (sk, pk) = owner_party(1);
-        let cm = coin(1, 5, pk).commitment();
-        let vsk = derive_coin_signing_key(&sk, cm);
-        let vpk = derive_coin_vpk(&sk, cm);
-        let msg = Fr::from(77u64);
-        let sig = sign_coin_message(&vsk, msg);
-
-        assert!(verify_coin_signature(&vpk, msg, &sig));
-        assert!(!verify_coin_signature(&vpk, msg + Fr::from(1u64), &sig));
-        assert!(!verify_coin_signature(&derive_coin_vpk(&sk, cm + Fr::from(1u64)), msg, &sig));
-        assert_eq!(sig, sign_coin_message(&vsk, msg), "signing must be deterministic");
-    }
-
-    #[test]
-    fn signature_verification_is_total_on_junk() {
-        let (sk, pk) = owner_party(1);
-        let vpk = derive_coin_vpk(&sk, coin(1, 5, pk).commitment());
-        let msg = Fr::from(77u64);
-        // Includes the edge cases where a scalar is 0 or -1, and where both
-        // parts of `s·G − c·vpk` vanish: all just `false`, never a panic.
-        for (c, s) in [
-            (Fr::from(0u64), OwnerScalar::from(0u64)),
-            (Fr::from(1u64), OwnerScalar::from(0u64)),
-            (Fr::from(0u64), OwnerScalar::from(1u64)),
-            (-Fr::from(1u64), -OwnerScalar::from(1u64)),
-        ] {
-            assert!(!verify_coin_signature(&vpk, msg, &CoinSignature { c, s }));
-        }
-    }
-
-    #[test]
-    fn s_limbs_recompose_to_s() {
-        let (sk, pk) = owner_party(1);
-        let vsk = derive_coin_signing_key(&sk, coin(1, 5, pk).commitment());
-        let sig = sign_coin_message(&vsk, Fr::from(77u64));
-        let (lo, hi) = sig.s_limbs();
-
-        let bits = |x: Fr| x.into_bigint().to_bits_le();
-        assert!(bits(lo)[SIG_S_LO_BITS..].iter().all(|b| !b));
-        let mut recomposed = bits(lo)[..SIG_S_LO_BITS].to_vec();
-        recomposed.extend_from_slice(&bits(hi)[..768 - SIG_S_LO_BITS]);
-        assert_eq!(recomposed, sig.s.into_bigint().to_bits_le());
-    }
-
-    #[test]
-    fn vpk_is_per_coin_and_unrelated_to_the_nullifier() {
+    fn tag_key_is_per_coin_and_unrelated_to_the_nullifier() {
         let (alice_sk, alice_pk) = owner_party(1);
         let (bob_sk, _) = owner_party(2);
         let cm = coin(1, 5, alice_pk).commitment();
         let other_cm = coin(2, 5, alice_pk).commitment();
 
-        assert_eq!(derive_coin_vpk(&alice_sk, cm), derive_coin_vpk(&alice_sk, cm));
-        assert_ne!(derive_coin_vpk(&alice_sk, cm), derive_coin_vpk(&alice_sk, other_cm));
-        assert_ne!(derive_coin_vpk(&alice_sk, cm), derive_coin_vpk(&bob_sk, cm));
-        assert_ne!(derive_coin_signing_key(&alice_sk, cm), derive_nullifier(cm, &alice_sk));
+        assert_eq!(derive_tag_key(&alice_sk, cm), derive_tag_key(&alice_sk, cm));
+        assert_ne!(derive_tag_key(&alice_sk, cm), derive_tag_key(&alice_sk, other_cm));
+        assert_ne!(derive_tag_key(&alice_sk, cm), derive_tag_key(&bob_sk, cm));
+        assert_ne!(derive_tag_key(&alice_sk, cm), derive_nullifier(cm, &alice_sk));
     }
 
     // ---- entries ------------------------------------------------------------
 
     #[test]
-    fn signature_covers_nullifier_outputs_and_ciphertext() {
+    fn tag_covers_nullifier_and_outputs_only() {
         let w = world();
         let s = w.alice_spends(&w.bob_coin, 1, 1).unwrap();
-        assert!(verify_coin_signature(&s.tx.vpks[0], s.entry.signature_message(0), &s.entry.signatures[0]));
+        let tk = s.tx.tag_keys[0];
+        let valid = |e: &BoardEntry| e.tags[0] == coin_tag(tk, e.nullifiers[0], e.outputs_hash());
+        assert!(valid(&s.entry));
 
         let tampered = |edit: &dyn Fn(&mut BoardEntry)| {
             let mut e = s.entry.clone();
             edit(&mut e);
-            verify_coin_signature(&s.tx.vpks[0], e.signature_message(0), &e.signatures[0])
+            valid(&e)
         };
         assert!(!tampered(&|e| e.nullifiers[0] += Fr::from(1u64)));
         assert!(!tampered(&|e| e.output_commitments[0] += Fr::from(1u64)));
-        assert!(!tampered(&|e| e.ciphertext[0] ^= 1));
-        assert!(!tampered(&|e| e.ek_pk[0] ^= 1));
-        assert!(!tampered(&|e| e.key_encs[0][0] ^= 1));
+        assert!(!tampered(&|e| e.tags[0] += Fr::from(1u64)));
+        // A full copy of the entry with another payload is the same spend.
+        assert!(tampered(&|e| e.ciphertext[0] ^= 1));
+        // Under any other key the tag is junk.
+        assert!(s.entry.tags[0] != coin_tag(tk + Fr::from(1u64), s.entry.nullifiers[0], s.entry.outputs_hash()));
     }
 
     #[test]
-    fn posted_bytes_contain_no_roots_or_vpk() {
+    fn posted_bytes_contain_no_roots_or_tag_key() {
         let mut w = world();
         let s = w.alice_spends(&w.bob_coin, 1, 1).unwrap();
         w.history.append(&s.entry);
@@ -1891,9 +1734,7 @@ mod tests {
         assert!(contains(fr_bytes(s.entry.nullifiers[0])), "sanity: the encoding under test is the right one");
         assert!(!contains(fr_bytes(opening.prev_board_root)));
         assert!(!contains(fr_bytes(opening.prev_nullifier_root)));
-        assert!(!contains(fr_bytes(hash_vpk(&s.tx.vpks[0]))));
-        let (vx, _) = owner_pk_to_field_pair(&s.tx.vpks[0]);
-        assert!(!contains(fr_bytes(vx)));
+        assert!(!contains(fr_bytes(s.tx.tag_keys[0])));
     }
 
     #[test]
@@ -1987,7 +1828,7 @@ mod tests {
             key_encs: vec![],
             nullifiers: vec![nullifier],
             output_commitments: vec![],
-            signatures: vec![CoinSignature { c: Fr::from(0u64), s: OwnerScalar::from(0u64) }],
+            tags: vec![Fr::from(0u64)],
         };
         let sentinel_low = Fr::from(0u64);
         let sentinel_high = max_nullifier();
@@ -1995,12 +1836,12 @@ mod tests {
         for nullifier in [sentinel_low, sentinel_high, sentinel_low, sentinel_high, Fr::from(5u64)] {
             history.append(&empty(nullifier));
         }
-        // Malformed shapes: no inputs, missing signatures, too many inputs.
+        // Malformed shapes: no inputs, missing tags, too many inputs.
         let mut odd = empty(Fr::from(7u64));
         odd.nullifiers = vec![];
         history.append(&odd);
         odd.nullifiers = vec![Fr::from(8u64); MAX_INPUTS + 2];
-        odd.signatures = vec![];
+        odd.tags = vec![];
         history.append(&odd);
         assert_eq!(history.opening(history.len() - 1).unwrap().inputs.len(), MAX_INPUTS);
 
@@ -2110,9 +1951,9 @@ mod tests {
     fn copy_can_reuse_real_public_fields_and_still_is_just_junk() {
         let mut w = world();
         let alice = w.alice_spends(&w.bob_coin, 1, 1).unwrap();
-        // Everything public from the real carrier, with its genuine signature,
-        // but a payload of the attacker's own: the signature covers the
-        // ciphertext, and different outputs would need a new signature.
+        // Everything public from the real carrier, with its genuine tag, but
+        // outputs and a payload of the attacker's own: the tag covers the
+        // outputs, so different outputs would need a new tag.
         let mut copy = alice.entry.clone();
         copy.ciphertext = vec![1; 40];
         copy.output_commitments = vec![Fr::from(999u64)];
@@ -2164,10 +2005,10 @@ mod tests {
 
     // ---- double-spends ------------------------------------------------------
 
-    /// Two validly signed spends of one coin: first one wins, at both the
+    /// Two validly tagged spends of one coin: first one wins, at both the
     /// recipient and the next spender, even though both share an anchor.
     #[test]
-    fn first_validly_signed_spend_wins() {
+    fn first_validly_tagged_spend_wins() {
         let mut w = world();
         let to_bob = w.alice_spends(&w.bob_coin, 1, 1).unwrap();
         let to_carol = w.alice_spends(&w.carol_coin, 1, 2).unwrap();
@@ -2177,7 +2018,7 @@ mod tests {
         w.receipt(bob_slot, &to_bob).expect("first spend stands");
         assert_eq!(
             w.receipt(carol_slot, &to_carol).err(),
-            Some("double-spend: a validly signed spend of different outputs came first"),
+            Some("double-spend: a validly tagged spend of different outputs came first"),
         );
 
         w.bob_spends_onward(bob_slot, &to_bob).expect("first spend's coin stays spendable");
@@ -2185,7 +2026,7 @@ mod tests {
         // A recipient ignoring the rejection still can't spend onward.
         let (carol_sk, _) = owner_party(3);
         let size = w.history.len();
-        let parent = w.history.parent_witness(carol_slot, &to_carol.pv, &to_carol.tx.vpks, size);
+        let parent = w.history.parent_witness(carol_slot, &to_carol.pv, size);
         let err = spend(&w.history, carol_sk, &w.carol_coin, &[coin(0xD1, 100, owner_party(4).1)], size, Some(&parent), 3);
         assert_eq!(err.err(), Some("parent's window is not clean"));
     }
@@ -2201,44 +2042,42 @@ mod tests {
         );
     }
 
-    /// Hiding a double-spend behind a broken signature: the first spend posts a
-    /// bad `σ` so it would count as junk later. So the broken one must itself
-    /// be unusable, by the recipient and by anyone spending onward.
+    /// Hiding a double-spend behind a broken tag: the first spend posts a bad
+    /// `τ` so it would count as junk later. So the broken one must itself be
+    /// unusable, by the recipient and by anyone spending onward.
     #[test]
-    fn invalid_parent_signature_is_rejected() {
+    fn invalid_parent_tag_is_rejected() {
         let mut w = world();
         let mut alice = w.alice_spends(&w.bob_coin, 1, 1).unwrap();
-        alice.entry.signatures[0] = CoinSignature { c: Fr::from(1u64), s: OwnerScalar::from(1u64) };
+        alice.entry.tags[0] = Fr::from(1u64);
         let slot = w.history.append(&alice.entry);
 
-        assert_eq!(
-            w.receipt(slot, &alice).err(),
-            Some("carrier's signature does not verify under its vpk"),
-        );
-        assert_eq!(w.bob_spends_onward(slot, &alice).err(), Some("parent's signature does not verify"));
+        assert_eq!(w.receipt(slot, &alice).err(), Some("carrier's tag does not verify under its tag key"));
+        assert_eq!(w.bob_spends_onward(slot, &alice).err(), Some("parent's tag does not verify"));
     }
 
-    /// `vpk` comes from the sender, so it has to be pinned by the proof.
+    /// The tag key comes from the sender, so it has to be pinned by the proof.
     #[test]
-    fn fake_vpk_is_rejected() {
+    fn fake_tag_key_is_rejected() {
         let mut w = world();
         let alice = w.alice_spends(&w.bob_coin, 1, 1).unwrap();
         let slot = w.history.append(&alice.entry);
-        let fake_vpk = owner_party(7).1;
+        let fake_tag_key = Fr::from(7u64);
 
         let mut lying_tx = alice.tx.clone();
-        lying_tx.vpks = vec![fake_vpk];
+        lying_tx.tag_keys = vec![fake_tag_key];
         assert_eq!(
             check_receipt(&w.history, slot, &alice.entry, &lying_tx, proof_ok).err(),
             Some("spend proof does not verify"),
         );
 
+        // A parent statement claiming another key doesn't match the posted tag.
         let (bob_sk, _) = owner_party(2);
         let size = w.history.len();
-        let mut parent = w.history.parent_witness(slot, &alice.pv, &alice.tx.vpks, size);
-        parent.vpks = vec![fake_vpk];
+        let mut parent = w.history.parent_witness(slot, &alice.pv, size);
+        parent.public_values.tag_keys = vec![fake_tag_key];
         let err = spend(&w.history, bob_sk, &w.bob_coin, &[w.carol_coin.clone()], size, Some(&parent), 3);
-        assert_eq!(err.err(), Some("parent's vpk does not match its proof"));
+        assert_eq!(err.err(), Some("parent's tag does not verify"));
     }
 
     // ---- no cap on copies ----------------------------------------------------
@@ -2282,7 +2121,7 @@ mod tests {
         let onward = |parent: &ParentWitness| {
             spend(&w.history, bob_sk, &w.bob_coin, &[w.carol_coin.clone()], size, Some(parent), 3).err()
         };
-        let parent = w.history.parent_witness(slot, &alice.pv, &alice.tx.vpks, size);
+        let parent = w.history.parent_witness(slot, &alice.pv, size);
         assert_eq!(onward(&parent), None);
 
         // Hiding the copy: claim an empty window using the pre-copy tree.
@@ -2309,12 +2148,12 @@ mod tests {
         };
 
         // The parent's proof claims a nullifier root that never existed.
-        let mut fake_root = w.history.parent_witness(slot, &alice.pv, &alice.tx.vpks, size);
+        let mut fake_root = w.history.parent_witness(slot, &alice.pv, size);
         fake_root.public_values.anchor.nullifier_root += Fr::from(1u64);
         assert_eq!(onward(&fake_root), Some("parent's anchor is not a real state preceding it"));
 
         // A real leaf, but the wrong one for the claimed anchor.
-        let mut wrong_leaf = w.history.parent_witness(slot, &alice.pv, &alice.tx.vpks, size);
+        let mut wrong_leaf = w.history.parent_witness(slot, &alice.pv, size);
         wrong_leaf.anchor_leaf = w.history.opening(0).unwrap().clone();
         wrong_leaf.anchor_leaf_path = w.history.board_path(0, size);
         assert_eq!(onward(&wrong_leaf), Some("parent's anchor is not a real state preceding it"));
@@ -2324,7 +2163,7 @@ mod tests {
         let later = junk_copy(Fr::from(5u64), 1);
         w.history.append(&later);
         let size = w.history.len();
-        let mut parent = w.history.parent_witness(slot, &alice.pv, &alice.tx.vpks, size);
+        let mut parent = w.history.parent_witness(slot, &alice.pv, size);
         parent.public_values.anchor = w.history.anchor_at(2).unwrap();
         parent.anchor_leaf = w.history.opening(2).unwrap().clone();
         parent.anchor_leaf_path = w.history.board_path(2, size);
@@ -2341,12 +2180,12 @@ mod tests {
         let (bob_sk, _) = owner_party(2);
 
         // Anchored at a state from before the parent existed.
-        let parent = w.history.parent_witness(slot, &alice.pv, &alice.tx.vpks, size);
+        let parent = w.history.parent_witness(slot, &alice.pv, size);
         let err = spend(&w.history, bob_sk, &w.bob_coin, &[w.carol_coin.clone()], slot, Some(&parent), 3);
         assert_eq!(err.err(), Some("parent entry is not in this spend's anchor state"));
 
         // A coin the parent never created.
-        let parent = w.history.parent_witness(slot, &alice.pv, &alice.tx.vpks, size);
+        let parent = w.history.parent_witness(slot, &alice.pv, size);
         let phantom = coin(0xEE, 100, owner_party(2).1);
         let err = spend(&w.history, bob_sk, &phantom, &[w.carol_coin.clone()], size, Some(&parent), 3);
         assert_eq!(err.err(), Some("parent does not create the input coin"));
@@ -2464,8 +2303,8 @@ mod tests {
         fn alice_spends_both(&self, output: &Coin, anchor_size: usize, id: u64) -> Result<Spend, &'static str> {
             let h = &self.w.history;
             let parents = [
-                h.parent_witness(0, &self.w.genesis.pv, &self.w.genesis.tx.vpks, anchor_size),
-                h.parent_witness(1, &self.second_mint.pv, &self.second_mint.tx.vpks, anchor_size),
+                h.parent_witness(0, &self.w.genesis.pv, anchor_size),
+                h.parent_witness(1, &self.second_mint.pv, anchor_size),
             ];
             let inputs = [self.w.alice_coin.clone(), self.second_coin.clone()];
             spend_inputs(h, self.w.alice_sk, &inputs, std::slice::from_ref(output), anchor_size, &parents, id)
@@ -2478,7 +2317,7 @@ mod tests {
         /// Bob spends onward from the two-input carrier at `slot`.
         fn bob_spends_onward(&self, slot: usize, carrier: &Spend) -> Result<Spend, &'static str> {
             let size = self.w.history.len();
-            let parent = self.w.history.parent_witness(slot, &carrier.pv, &carrier.tx.vpks, size);
+            let parent = self.w.history.parent_witness(slot, &carrier.pv, size);
             let to_carol = coin(0xC1, 150, owner_party(3).1);
             spend(&self.w.history, owner_party(2).0, &self.bob_coin(), &[to_carol], size, Some(&parent), 100)
         }
@@ -2490,7 +2329,7 @@ mod tests {
         let mut t = TwoCoins::new();
         let alice = t.alice_spends_both(&t.bob_coin(), 2, 1).unwrap();
         assert_eq!(alice.entry.nullifiers.len(), 2);
-        assert_eq!(alice.entry.signatures.len(), 2);
+        assert_eq!(alice.entry.tags.len(), 2);
         let slot = t.w.history.append(&alice.entry);
         assert_eq!(check_receipt(&t.w.history, slot, &alice.entry, &alice.tx, proof_ok).unwrap(), alice.pv);
         let bob = t.bob_spends_onward(slot, &alice).unwrap();
@@ -2513,7 +2352,7 @@ mod tests {
     fn every_input_needs_its_own_parent() {
         let t = TwoCoins::new();
         let h = &t.w.history;
-        let only_one = [h.parent_witness(0, &t.w.genesis.pv, &t.w.genesis.tx.vpks, 2)];
+        let only_one = [h.parent_witness(0, &t.w.genesis.pv, 2)];
         let inputs = [t.w.alice_coin.clone(), t.second_coin.clone()];
         let err = spend_inputs(h, t.w.alice_sk, &inputs, &[t.bob_coin()], 2, &only_one, 1);
         assert_eq!(err.err(), Some("every input needs its own parent"));
@@ -2527,7 +2366,7 @@ mod tests {
         let mut t = TwoCoins::new();
         // Both proved at anchor 2, so both pass non-membership.
         let both = t.alice_spends_both(&t.bob_coin(), 2, 1).unwrap();
-        let parent = t.w.history.parent_witness(1, &t.second_mint.pv, &t.second_mint.tx.vpks, 2);
+        let parent = t.w.history.parent_witness(1, &t.second_mint.pv, 2);
         let second_alone =
             spend(&t.w.history, t.w.alice_sk, &t.second_coin, &[coin(0xC2, 50, owner_party(3).1)], 2, Some(&parent), 2)
                 .unwrap();
@@ -2536,7 +2375,7 @@ mod tests {
 
         assert_eq!(
             check_receipt(&t.w.history, slot, &both.entry, &both.tx, proof_ok).err(),
-            Some("double-spend: a validly signed spend of different outputs came first"),
+            Some("double-spend: a validly tagged spend of different outputs came first"),
         );
         assert_eq!(t.bob_spends_onward(slot, &both).err(), Some("parent's window is not clean"));
     }
@@ -2566,7 +2405,7 @@ mod tests {
         let alice = t.alice_spends_both(&t.bob_coin(), 2, 1).unwrap();
         let mut truncated = alice.entry.clone();
         truncated.nullifiers.truncate(1);
-        truncated.signatures.truncate(1);
+        truncated.tags.truncate(1);
         let copy_slot = t.w.history.append(&truncated);
         let slot = t.w.history.append(&alice.entry);
 
@@ -2590,15 +2429,15 @@ mod tests {
             let to_carol = coin(0xC1, 150, owner_party(3).1);
             spend(&t.w.history, owner_party(2).0, &t.bob_coin(), &[to_carol], size, Some(parent), 3).err()
         };
-        let parent = t.w.history.parent_witness(slot, &alice.pv, &alice.tx.vpks, size);
+        let parent = t.w.history.parent_witness(slot, &alice.pv, size);
 
         let mut one_key = parent.clone();
-        one_key.vpks.truncate(1);
-        assert_eq!(onward(&one_key), Some("parent witness needs one key and one window per parent input"));
+        one_key.public_values.tag_keys.truncate(1);
+        assert_eq!(onward(&one_key), Some("parent needs one tag key and one window per parent input"));
 
         let mut swapped = parent.clone();
-        swapped.vpks.swap(0, 1);
-        assert_eq!(onward(&swapped), Some("parent's vpk does not match its proof"));
+        swapped.public_values.tag_keys.swap(0, 1);
+        assert_eq!(onward(&swapped), Some("parent's tag does not verify"));
 
         // A proof claiming only the first input can't stand for this entry.
         let mut one_input = parent;

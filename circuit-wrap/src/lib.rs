@@ -95,8 +95,7 @@ where
 }
 
 /// `2^i · base` for `i < n`, computed once so that several scalar
-/// multiplications of one base share the doublings: a fold checks every
-/// occurrence's signature under the same key.
+/// multiplications of one base share the doublings.
 ///
 /// [`PowersOfTwo::scalar_mul_le`] is `ark-r1cs-std`'s algorithm step for step,
 /// only reading the doublings from this table, so its completeness argument

@@ -12,7 +12,7 @@
 //! entry landing first doesn't invalidate it. Serial numbers are public and
 //! copyable, so an occurrence of one doesn't prove anything by itself: the
 //! spender shows each occurrence in its parent's window is either the same spend
-//! or carries an invalid signature. See [`parent_checks`].
+//! or carries an invalid tag. See [`parent_checks`].
 //!
 //! **Folding, with no cap on copies.** [`FoldCircuit`] verifies a proof `R` (a
 //! spend proof `P`, or an earlier fold over `P`), publishes `R`'s statement
@@ -36,13 +36,13 @@
 //!
 //! **Totality.** Window occurrences can be arbitrary junk posted by anyone. So
 //! checking one must *evaluate to false*, never make the circuit unsatisfiable:
-//! otherwise a single junk copy could stop a coin from ever being spent. That's
-//! why signatures use challenge form (no attacker-supplied curve point to
-//! parse), and it relies on scalar multiplication (`scalar_mul_le`, and
-//! `scalar_mul_le_compact` for witness bases, the same algorithm) being complete
-//! for scalars of up to 753 bits. Its incomplete additions only cover the low 751 bits, where the
-//! accumulator stays odd and below `2^i`, so it can never equal `±2^i` mod the
-//! group order; everything else goes through complete formulas.
+//! otherwise a single junk copy could stop a coin from ever being spent. A tag
+//! check is one Poseidon hash and an equality test, so junk simply compares
+//! unequal. The one scalar multiplication left, `pk = sk·G`, relies on
+//! `scalar_mul_le` being complete for scalars of up to 753 bits. Its incomplete
+//! additions only cover the low 751 bits, where the accumulator stays odd and
+//! below `2^i`, so it can never equal `±2^i` mod the group order; everything
+//! else goes through complete formulas.
 //!
 //! **One verifying key for every generation.** `SpendStepCircuit` embeds the
 //! wrap circuit's VK as a constant, and that circuit takes the VK it verifies as
@@ -73,7 +73,7 @@ use ark_crypto_primitives::snark::{constraints::SNARKGadget, BooleanInputVar};
 use ark_crypto_primitives::sponge::{
     constraints::CryptographicSpongeVar, poseidon::constraints::PoseidonSpongeVar,
 };
-use ark_ec::{AffineRepr, CurveGroup, PrimeGroup};
+use ark_ec::{CurveGroup, PrimeGroup};
 use ark_ff::{BigInteger, PrimeField};
 use cloakkchain_circuit_wrap::snark::{
     PreparedVerifyingKeyVar, Proof, ProofVar, ProvingKey, Snark, VerifierGadget, VerifyingKey, VerifyingKeyVar,
@@ -85,12 +85,11 @@ use ark_relations::r1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisE
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ark_snark::SNARK;
 use ark_std::rand::{CryptoRng, RngCore};
-use cloakkchain_circuit_wrap::{chunks_per_value, combine_chunks_var, public_input_chunks, Fr6, PowersOfTwo, CHUNK_BITS};
+use cloakkchain_circuit_wrap::{chunks_per_value, combine_chunks_var, public_input_chunks, Fr6, CHUNK_BITS};
 use cloakkchain_lib::{
-    derive_coin_vpk, derive_nullifier, genesis_pk, hash_vpk, owner_pk_to_field_pair, poseidon_params, Anchor,
-    Coin, CoinSignature, Fr, IndexedLeaf, LeafOpening, NonMembershipWitness, Occurrence, OwnerPk, OwnerScalar,
-    ParentWitness, SpendPublicValues, WindowWitness, SIG_CHALLENGE_DOMAIN, SIG_KEY_DOMAIN, SIG_S_LO_BITS,
-    TREE_DEPTH,
+    derive_nullifier, derive_tag_key, genesis_pk, owner_pk_to_field_pair, poseidon_params, Anchor, Coin, Fr,
+    IndexedLeaf, LeafOpening, NonMembershipWitness, Occurrence, OwnerPk, OwnerScalar, ParentWitness,
+    SpendPublicValues, WindowWitness, TAG_DOMAIN, TAG_KEY_DOMAIN, TREE_DEPTH,
 };
 
 type Fp = FpVar<Fr>;
@@ -114,11 +113,12 @@ pub const MAX_OUTPUTS: usize = 1;
 /// Total public-input count for [`GenesisSpendCircuit`]/[`SpendStepCircuit`]
 /// (both share the same layout):
 /// `output_commitments[0..MAX_OUTPUTS], anchor.size, anchor.board_root,
-/// anchor.nullifier_root, nullifiers[0..MAX_INPUTS], vpk_hashes[0..MAX_INPUTS],
+/// anchor.nullifier_root, nullifiers[0..MAX_INPUTS], tag_keys[0..MAX_INPUTS],
 /// window_heads[0..MAX_INPUTS], origin_vk_hash, vk_hash`, shared by
 /// [`FoldCircuit`] too. Unused input slots publish zeros. `vk_hash` must be
-/// last: that's where the wrap circuit looks for it. `pk_p` and the `vpk`s are
-/// private witnesses, not part of this vector.
+/// last: that's where the wrap circuit looks for it. `pk_p` is a private
+/// witness, not part of this vector. The whole statement is seen only by the
+/// recipient: it travels inside the ciphertext.
 pub const SPEND_PUBLIC_INPUT_COUNT: usize = MAX_OUTPUTS + 5 + 3 * MAX_INPUTS;
 
 /// Occurrences one [`FoldCircuit`] proof can fold. The fixed part of a fold
@@ -133,8 +133,8 @@ const PARENT_ANCHOR_SIZE: usize = MAX_OUTPUTS;
 const PARENT_ANCHOR_BOARD_ROOT: usize = MAX_OUTPUTS + 1;
 const PARENT_ANCHOR_NULLIFIER_ROOT: usize = MAX_OUTPUTS + 2;
 const PARENT_NULLIFIERS_START: usize = MAX_OUTPUTS + 3;
-const PARENT_VPK_HASHES_START: usize = PARENT_NULLIFIERS_START + MAX_INPUTS;
-const PARENT_WINDOW_HEADS_START: usize = PARENT_VPK_HASHES_START + MAX_INPUTS;
+const PARENT_TAG_KEYS_START: usize = PARENT_NULLIFIERS_START + MAX_INPUTS;
+const PARENT_WINDOW_HEADS_START: usize = PARENT_TAG_KEYS_START + MAX_INPUTS;
 const PARENT_ORIGIN_VK_HASH: usize = SPEND_PUBLIC_INPUT_COUNT - 2;
 const PARENT_VK_HASH: usize = SPEND_PUBLIC_INPUT_COUNT - 1;
 
@@ -203,7 +203,7 @@ pub fn spend_public_inputs(
     out.push(pv.anchor.board_root);
     out.push(pv.anchor.nullifier_root);
     out.extend(pad_inputs(&pv.nullifiers));
-    out.extend(pad_inputs(&pv.vpk_hashes));
+    out.extend(pad_inputs(&pv.tag_keys));
     out.extend(window_heads);
     out.push(origin_vk_hash);
     out.push(vk_hash);
@@ -422,109 +422,14 @@ fn generator_var(cs: ConstraintSystemRef<Fr>) -> Result<G1Var, SynthesisError> {
     G1Var::new_constant(cs, ark_mnt6_753::G1Projective::generator())
 }
 
-// ---- signatures --------------------------------------------------------------
+// ---- tags --------------------------------------------------------------------
 
-/// A per-coin key as circuit variables: a real curve point, since it gets
-/// multiplied, with its coordinates alongside for hashing.
-struct CoinKeyVar {
-    point: G1Var,
-    x: Fp,
-    y: Fp,
-}
-
-impl CoinKeyVar {
-    fn from_point(point: G1Var) -> Result<Self, SynthesisError> {
-        let affine = point.to_affine()?;
-        Ok(Self { point, x: affine.x, y: affine.y })
-    }
-
-    /// Defaults to the generator when there's no value: unlike a zero field
-    /// element it's a real point, so the group arithmetic stays well defined.
-    fn new_witness(cs: ConstraintSystemRef<Fr>, vpk: Option<&OwnerPk>) -> Result<Self, SynthesisError> {
-        let native = vpk.copied().unwrap_or(ark_mnt6_753::G1Affine::generator());
-        Self::from_point(G1Var::new_witness(cs, || Ok(native.into_group()))?)
-    }
-
-    /// Mirrors `cloakkchain_lib::hash_vpk`.
-    fn hash(&self, cs: ConstraintSystemRef<Fr>) -> Result<Fp, SynthesisError> {
-        poseidon_hash_var(cs, &[self.x.clone(), self.y.clone()])
-    }
-
-    /// The doublings of this key, shared by every signature checked under it.
-    /// A witness base, so the compact table (see `PowersOfTwo`) rather than the
-    /// library's scalar-mult, whose rows would grow very dense.
-    fn powers(&self) -> Result<KeyPowers, SynthesisError> {
-        PowersOfTwo::new(&self.point, Fr::MODULUS_BIT_SIZE as usize)
-    }
-}
-
-type KeyPowers = PowersOfTwo<ark_mnt6_753::g1::Config>;
-
-/// `σ` as it enters hashes: `c` plus `s`'s two limbs. `native_s` is only for
-/// witnessing `s`'s bits when a signature is actually verified, which plenty of
-/// leaves never are.
-struct CoinSignatureVar {
-    c: Fp,
-    s_lo: Fp,
-    s_hi: Fp,
-    native_s: Option<OwnerScalar>,
-}
-
-impl CoinSignatureVar {
-    fn new_witness(cs: ConstraintSystemRef<Fr>, sig: Option<&CoinSignature>) -> Result<Self, SynthesisError> {
-        let limbs = sig.map(CoinSignature::s_limbs);
-        Ok(Self {
-            c: alloc_fp(cs.clone(), sig.map(|s| s.c))?,
-            s_lo: alloc_fp(cs.clone(), limbs.map(|(lo, _)| lo))?,
-            s_hi: alloc_fp(cs, limbs.map(|(_, hi)| hi))?,
-            native_s: sig.map(|s| s.s),
-        })
-    }
-
-    /// Mirrors `cloakkchain_lib::verify_coin_signature`: `c == H(s·G − c·vpk,
-    /// vpk, msg)`. Evaluates to `false` on junk rather than becoming
-    /// unsatisfiable — see the module doc comment.
-    ///
-    /// The bits-to-limbs equalities are enforced, not returned, and that's
-    /// still total: `s` is a canonical scalar on every entry that parses, so
-    /// its limbs always decompose. The limbs are bound by the enclosing hash,
-    /// so the bits are unique too.
-    fn verify(
-        &self,
-        cs: ConstraintSystemRef<Fr>,
-        vpk: &CoinKeyVar,
-        vpk_powers: &KeyPowers,
-        msg: &Fp,
-    ) -> Result<Boolean<Fr>, SynthesisError> {
-        let s_bit_values: Vec<bool> = self.native_s.unwrap_or(OwnerScalar::from(0u64)).into_bigint().to_bits_le();
-        let s_bits: Vec<Boolean<Fr>> = (0..OwnerScalar::MODULUS_BIT_SIZE as usize)
-            .map(|i| Boolean::new_witness(cs.clone(), || Ok(s_bit_values[i])))
-            .collect::<Result<_, _>>()?;
-        Boolean::le_bits_to_fp(&s_bits[..SIG_S_LO_BITS])?.enforce_equal(&self.s_lo)?;
-        Boolean::le_bits_to_fp(&s_bits[SIG_S_LO_BITS..])?.enforce_equal(&self.s_hi)?;
-
-        // Canonical, and accepts any field value: junk `c` can't fail here.
-        let c_bits = self.c.to_bits_le()?;
-
-        let s_g = generator_var(cs.clone())?.scalar_mul_le(s_bits.iter())?;
-        let c_vpk = vpk_powers.scalar_mul_le(&c_bits)?;
-        let r = (s_g - c_vpk).to_affine()?;
-        let challenge = poseidon_hash_var(
-            cs,
-            &[Fp::constant(Fr::from(SIG_CHALLENGE_DOMAIN)), r.x, r.y, vpk.x.clone(), vpk.y.clone(), msg.clone()],
-        )?;
-        challenge.is_eq(&self.c)
-    }
-}
-
-/// Mirrors `cloakkchain_lib::signature_message`.
-fn signature_message_var(
-    cs: ConstraintSystemRef<Fr>,
-    nullifier: &Fp,
-    outputs_hash: &Fp,
-    ciphertext_commitment: &Fp,
-) -> Result<Fp, SynthesisError> {
-    poseidon_hash_var(cs, &[nullifier.clone(), outputs_hash.clone(), ciphertext_commitment.clone()])
+/// Mirrors `cloakkchain_lib::coin_tag`: `PRF_tk(SN ‖ H(O))`.
+fn coin_tag_var(cs: ConstraintSystemRef<Fr>, tag_key: &Fp, nullifier: &Fp, outputs_hash: &Fp) -> Result<Fp, SynthesisError> {
+    poseidon_hash_var(
+        cs,
+        &[Fp::constant(Fr::from(TAG_DOMAIN)), tag_key.clone(), nullifier.clone(), outputs_hash.clone()],
+    )
 }
 
 // ---- history leaves ------------------------------------------------------------
@@ -538,7 +443,7 @@ struct LeafOpeningVar {
     ciphertext_commitment: Fp,
     outputs_hash: Fp,
     nullifiers: Vec<Fp>,
-    signatures: Vec<CoinSignatureVar>,
+    tags: Vec<Fp>,
     prev_board_root: Fp,
     prev_nullifier_root: Fp,
 }
@@ -555,8 +460,8 @@ impl LeafOpeningVar {
             nullifiers: (0..MAX_INPUTS)
                 .map(|i| alloc_fp(cs.clone(), input(i).map(|p| p.nullifier)))
                 .collect::<Result<_, _>>()?,
-            signatures: (0..MAX_INPUTS)
-                .map(|i| CoinSignatureVar::new_witness(cs.clone(), input(i).map(|p| &p.signature)))
+            tags: (0..MAX_INPUTS)
+                .map(|i| alloc_fp(cs.clone(), input(i).map(|p| p.tag)))
                 .collect::<Result<_, _>>()?,
             prev_board_root: alloc_fp(cs.clone(), leaf.map(|l| l.prev_board_root))?,
             prev_nullifier_root: alloc_fp(cs, leaf.map(|l| l.prev_nullifier_root))?,
@@ -565,8 +470,8 @@ impl LeafOpeningVar {
 
     fn hash(&self, cs: ConstraintSystemRef<Fr>) -> Result<Fp, SynthesisError> {
         let mut preimage = vec![self.slot.clone(), self.ciphertext_commitment.clone(), self.outputs_hash.clone()];
-        for (nullifier, signature) in self.nullifiers.iter().zip(&self.signatures) {
-            preimage.extend([nullifier.clone(), signature.c.clone(), signature.s_lo.clone(), signature.s_hi.clone()]);
+        for (nullifier, tag) in self.nullifiers.iter().zip(&self.tags) {
+            preimage.extend([nullifier.clone(), tag.clone()]);
         }
         preimage.extend([self.prev_board_root.clone(), self.prev_nullifier_root.clone()]);
         poseidon_hash_var(cs, &preimage)
@@ -592,20 +497,9 @@ fn occurrence_link_var(
     cs: ConstraintSystemRef<Fr>,
     previous: &Fp,
     outputs_hash: &Fp,
-    ciphertext_commitment: &Fp,
-    signature: &CoinSignatureVar,
+    tag: &Fp,
 ) -> Result<Fp, SynthesisError> {
-    poseidon_hash_var(
-        cs,
-        &[
-            previous.clone(),
-            outputs_hash.clone(),
-            ciphertext_commitment.clone(),
-            signature.c.clone(),
-            signature.s_lo.clone(),
-            signature.s_hi.clone(),
-        ],
-    )
+    poseidon_hash_var(cs, &[previous.clone(), outputs_hash.clone(), tag.clone()])
 }
 
 /// The window, given a head that folds have certified: under `root`, the
@@ -634,11 +528,11 @@ fn window_opens(
 }
 
 /// One of a statement's inputs, as a fold sees it: the serial number whose
-/// occurrences are folded, the hash of the key they're judged under, and the
-/// window head so far.
+/// occurrences are folded, the tag key they're judged under, and the window
+/// head so far.
 struct FoldTarget {
     nullifier: Fp,
-    vpk_hash: Fp,
+    tag_key: Fp,
     window_head: Fp,
 }
 
@@ -648,7 +542,7 @@ impl FoldTarget {
     fn input(pv: &ParentPublicVars, i: usize) -> Self {
         Self {
             nullifier: pv.nullifiers[i].clone(),
-            vpk_hash: pv.vpk_hashes[i].clone(),
+            tag_key: pv.tag_keys[i].clone(),
             window_head: pv.window_heads[i].clone(),
         }
     }
@@ -664,34 +558,30 @@ impl FoldTarget {
         };
         Ok(Self {
             nullifier: pick(&pv.nullifiers)?,
-            vpk_hash: pick(&pv.vpk_hashes)?,
+            tag_key: pick(&pv.tag_keys)?,
             window_head: pick(&pv.window_heads)?,
         })
     }
 }
 
 /// Folds up to `slots` occurrences of `target`'s serial number: each one
-/// mirrors `Occurrence::is_harmless` under the key `target` names and the
+/// mirrors `Occurrence::is_harmless` under the tag key `target` names and the
 /// statement's outputs, and links into its window head. Returns whether all of
-/// it holds, and the head it leads to. The key's doublings are shared across
-/// slots; unused slots are a zeroed dummy that `active` keeps out of the chain,
-/// and the active ones must come first.
+/// it holds, and the head it leads to. Unused slots are a zeroed dummy that
+/// `active` keeps out of the chain, and the active ones must come first.
 ///
 /// Total, like everything that reads occurrences: junk evaluates to a valid
 /// fold, and a double-spend evaluates to `false`, never an unsatisfiable
 /// circuit.
 fn fold_batch(
     cs: ConstraintSystemRef<Fr>,
-    vpk: Option<&OwnerPk>,
     occurrences: &[Occurrence],
     slots: usize,
     output_commitments: &[Fp],
     target: &FoldTarget,
 ) -> Result<(Boolean<Fr>, Fp), SynthesisError> {
     assert!(occurrences.len() <= slots, "more occurrences than slots");
-    let vpk = CoinKeyVar::new_witness(cs.clone(), vpk)?;
-    let vpk_powers = vpk.powers()?;
-    let mut all_ok = vpk.hash(cs.clone())?.is_eq(&target.vpk_hash)?;
+    let mut all_ok = Boolean::TRUE;
     let outputs_hash = poseidon_hash_var(cs.clone(), output_commitments)?;
 
     let mut head = target.window_head.clone();
@@ -703,15 +593,14 @@ fn fold_batch(
         previous_active = active.clone();
 
         let occ_outputs_hash = alloc_fp(cs.clone(), occurrence.map(|o| o.outputs_hash))?;
-        let occ_ciphertext = alloc_fp(cs.clone(), occurrence.map(|o| o.ciphertext_commitment))?;
-        let occ_signature = CoinSignatureVar::new_witness(cs.clone(), occurrence.map(|o| &o.signature))?;
+        let occ_tag = alloc_fp(cs.clone(), occurrence.map(|o| o.tag))?;
 
-        let msg = signature_message_var(cs.clone(), &target.nullifier, &occ_outputs_hash, &occ_ciphertext)?;
-        let valid = occ_signature.verify(cs.clone(), &vpk, &vpk_powers, &msg)?;
+        let expected = coin_tag_var(cs.clone(), &target.tag_key, &target.nullifier, &occ_outputs_hash)?;
+        let valid = occ_tag.is_eq(&expected)?;
         let harmless = &occ_outputs_hash.is_eq(&outputs_hash)? | &!valid;
         all_ok = &all_ok & &gate(harmless, &active);
 
-        let linked = occurrence_link_var(cs.clone(), &head, &occ_outputs_hash, &occ_ciphertext, &occ_signature)?;
+        let linked = occurrence_link_var(cs.clone(), &head, &occ_outputs_hash, &occ_tag)?;
         head = Fp::conditionally_select(&active, &linked, &head)?;
     }
     Ok((all_ok, head))
@@ -727,7 +616,7 @@ struct ParentPublicVars {
     anchor_board_root: Fp,
     anchor_nullifier_root: Fp,
     nullifiers: Vec<Fp>,
-    vpk_hashes: Vec<Fp>,
+    tag_keys: Vec<Fp>,
     window_heads: Vec<Fp>,
     origin_vk_hash: Fp,
     vk_hash: Fp,
@@ -744,7 +633,7 @@ impl ParentPublicVars {
             anchor_board_root: values[PARENT_ANCHOR_BOARD_ROOT].clone(),
             anchor_nullifier_root: values[PARENT_ANCHOR_NULLIFIER_ROOT].clone(),
             nullifiers: run(PARENT_NULLIFIERS_START, MAX_INPUTS),
-            vpk_hashes: run(PARENT_VPK_HASHES_START, MAX_INPUTS),
+            tag_keys: run(PARENT_TAG_KEYS_START, MAX_INPUTS),
             window_heads: run(PARENT_WINDOW_HEADS_START, MAX_INPUTS),
             origin_vk_hash: values[PARENT_ORIGIN_VK_HASH].clone(),
             vk_hash: values[PARENT_VK_HASH].clone(),
@@ -757,7 +646,7 @@ impl ParentPublicVars {
         let mut out = self.output_commitments.clone();
         out.extend([self.anchor_size.clone(), self.anchor_board_root.clone(), self.anchor_nullifier_root.clone()]);
         out.extend(self.nullifiers.iter().cloned());
-        out.extend(self.vpk_hashes.iter().cloned());
+        out.extend(self.tag_keys.iter().cloned());
         out
     }
 }
@@ -772,7 +661,7 @@ impl ParentPublicVars {
 ///
 /// Every one of the parent's input slots is checked: its serial number must
 /// match the leaf's, and a used slot (non-zero serial number, which no real
-/// coin lacks) must carry a valid signature and a clean window. Checking only
+/// coin lacks) must carry a valid tag and a clean window. Checking only
 /// the first would let the others be double-spent unnoticed.
 fn parent_checks(
     cs: ConstraintSystemRef<Fr>,
@@ -813,13 +702,11 @@ fn parent_checks(
     for i in 0..MAX_INPUTS {
         let used = !leaf.nullifiers[i].is_zero()?;
 
-        // Without this binding a dishonest parent could post a broken signature
-        // so that its spend looks like junk, then double-spend the coin.
-        let vpk = CoinKeyVar::new_witness(cs.clone(), witness.and_then(|w| w.vpks.get(i)))?;
-        let vpk_matches = vpk.hash(cs.clone())?.is_eq(&pv.vpk_hashes[i])?;
-        let msg =
-            signature_message_var(cs.clone(), &leaf.nullifiers[i], &leaf.outputs_hash, &leaf.ciphertext_commitment)?;
-        let signature_ok = leaf.signatures[i].verify(cs.clone(), &vpk, &vpk.powers()?, &msg)?;
+        // The tag key is the parent proof's, which derives it from the coin.
+        // Without that binding a dishonest parent could post a broken tag so
+        // that its spend looks like junk, then double-spend the coin.
+        let expected = coin_tag_var(cs.clone(), &pv.tag_keys[i], &leaf.nullifiers[i], &leaf.outputs_hash)?;
+        let tag_ok = leaf.tags[i].is_eq(&expected)?;
 
         let window_ok = window_opens(
             cs.clone(),
@@ -829,7 +716,7 @@ fn parent_checks(
             witness.and_then(|w| w.windows.get(i)),
         )?;
 
-        let input_ok = Boolean::kary_and(&[vpk_matches, signature_ok, window_ok])?;
+        let input_ok = &tag_ok & &window_ok;
         all_ok = &all_ok & &gate(input_ok, &used);
     }
     Ok(all_ok)
@@ -845,7 +732,7 @@ pub struct SpendCoreWitness {
     pub output_commitments: Option<[Fr; MAX_OUTPUTS]>,
     pub anchor: Option<Anchor>,
     pub nullifiers: Option<[Fr; MAX_INPUTS]>,
-    pub vpk_hashes: Option<[Fr; MAX_INPUTS]>,
+    pub tag_keys: Option<[Fr; MAX_INPUTS]>,
     /// The hash of the VK this proof is for. Not constrained by the circuit
     /// itself — see the module doc comment for who checks it.
     pub vk_hash: Option<Fr>,
@@ -880,12 +767,12 @@ impl SpendCoreWitness {
         let commitments: Vec<Fr> = input_coins.iter().map(Coin::commitment).collect();
         let real_outputs: Vec<Fr> = output_coins.iter().map(Coin::commitment).collect();
         let nullifiers: Vec<Fr> = commitments.iter().map(|cm| derive_nullifier(*cm, &sk)).collect();
-        let vpk_hashes: Vec<Fr> = commitments.iter().map(|cm| hash_vpk(&derive_coin_vpk(&sk, *cm))).collect();
+        let tag_keys: Vec<Fr> = commitments.iter().map(|cm| derive_tag_key(&sk, *cm)).collect();
         Self {
             output_commitments: Some(pad_outputs(&real_outputs)),
             anchor: Some(anchor),
             nullifiers: Some(pad_inputs(&nullifiers)),
-            vpk_hashes: Some(pad_inputs(&vpk_hashes)),
+            tag_keys: Some(pad_inputs(&tag_keys)),
             vk_hash: Some(vk_hash),
             pk_p: Some(input_coins[0].owner_pk),
             sk_p: Some(sk),
@@ -902,7 +789,7 @@ impl SpendCoreWitness {
             output_commitments: self.output_commitments?.to_vec(),
             anchor: self.anchor.clone()?,
             nullifiers: self.nullifiers?[..used].to_vec(),
-            vpk_hashes: self.vpk_hashes?[..used].to_vec(),
+            tag_keys: self.tag_keys?[..used].to_vec(),
         })
     }
 }
@@ -920,7 +807,7 @@ struct SpendCoreVars {
 
 /// Everything in `check_spend` but the parent: allocates the public inputs in
 /// their fixed order, then ownership, freshness at the anchor, the derivation of
-/// `SN` and `vpk`, and value conservation.
+/// `SN` and the tag key, and value conservation.
 fn synthesize_core(cs: ConstraintSystemRef<Fr>, w: &SpendCoreWitness) -> Result<SpendCoreVars, SynthesisError> {
     // --- public inputs, in the fixed order `spend_public_inputs` matches ---
     let output_commitments: Vec<Fp> = (0..MAX_OUTPUTS)
@@ -933,8 +820,8 @@ fn synthesize_core(cs: ConstraintSystemRef<Fr>, w: &SpendCoreWitness) -> Result<
     let nullifiers: Vec<Fp> = (0..MAX_INPUTS)
         .map(|i| Fp::new_input(cs.clone(), || opt(&w.nullifiers.map(|a| a[i]))))
         .collect::<Result<_, _>>()?;
-    let vpk_hashes: Vec<Fp> = (0..MAX_INPUTS)
-        .map(|i| Fp::new_input(cs.clone(), || opt(&w.vpk_hashes.map(|a| a[i]))))
+    let tag_keys: Vec<Fp> = (0..MAX_INPUTS)
+        .map(|i| Fp::new_input(cs.clone(), || opt(&w.tag_keys.map(|a| a[i]))))
         .collect::<Result<_, _>>()?;
     // A spend certifies no window and starts no fold chain; only folds set these.
     for _ in 0..MAX_INPUTS {
@@ -987,21 +874,20 @@ fn synthesize_core(cs: ConstraintSystemRef<Fr>, w: &SpendCoreWitness) -> Result<
 
         let commitment = coin.commitment(cs.clone())?;
 
-        // `SN` and `vpk` are correctly derived. This binding is essential:
-        // without it a spender could hand a recipient a fake `vpk`, under which
-        // their double-spend would look like junk. An unused slot publishes
-        // zeros, which is what marks it unused to the next spender.
+        // `SN` and the tag key are correctly derived from the same key and
+        // coin. This binding is essential: without it a spender could hand a
+        // recipient a fake tag key, under which their double-spend would look
+        // like junk. An unused slot publishes zeros, which is what marks it
+        // unused to the next spender.
         let own_nullifier = poseidon_hash_var(cs.clone(), &[commitment.clone(), sk_folded.clone()])?;
-        let vsk = poseidon_hash_var(
+        let tag_key = poseidon_hash_var(
             cs.clone(),
-            &[Fp::constant(Fr::from(SIG_KEY_DOMAIN)), commitment.clone(), sk_folded.clone()],
+            &[Fp::constant(Fr::from(TAG_KEY_DOMAIN)), commitment.clone(), sk_folded.clone()],
         )?;
-        let vsk_bits = vsk.to_bits_le()?;
-        let vpk = CoinKeyVar::from_point(generator_var(cs.clone())?.scalar_mul_le(vsk_bits.iter())?)?;
         let published_nullifier = Fp::conditionally_select(&input_active[i], &own_nullifier, &Fp::zero())?;
-        let published_vpk_hash = Fp::conditionally_select(&input_active[i], &vpk.hash(cs.clone())?, &Fp::zero())?;
+        let published_tag_key = Fp::conditionally_select(&input_active[i], &tag_key, &Fp::zero())?;
         published_nullifier.enforce_equal(&nullifiers[i])?;
-        published_vpk_hash.enforce_equal(&vpk_hashes[i])?;
+        published_tag_key.enforce_equal(&tag_keys[i])?;
 
         // The same coin twice would count its value twice, and nothing else
         // catches it: both are absent at the anchor. Used slots come first, so
@@ -1207,8 +1093,6 @@ pub struct FoldCircuit {
     /// Which of the spend's inputs this fold is for: its serial number's
     /// occurrences are folded into its window head.
     pub input: usize,
-    /// That input coin's per-coin key, which harmlessness is judged under.
-    pub vpk: Option<OwnerPk>,
     /// At most [`FOLD_BATCH`], oldest first.
     pub occurrences: Vec<Occurrence>,
     /// The hash of this circuit's own VK, known once setup has run.
@@ -1258,7 +1142,7 @@ impl ConstraintSynthesizer<Fr> for FoldCircuit {
         let target = FoldTarget::select(&pv, &selector)?;
 
         let (folds_ok, head) =
-            fold_batch(cs, self.vpk.as_ref(), &self.occurrences, FOLD_BATCH, &pv.output_commitments, &target)?;
+            fold_batch(cs, &self.occurrences, FOLD_BATCH, &pv.output_commitments, &target)?;
         folds_ok.enforce_equal(&Boolean::TRUE)?;
         for (i, bit) in selector.iter().enumerate() {
             let expected = Fp::conditionally_select(bit, &head, &pv.window_heads[i])?;
@@ -1278,7 +1162,6 @@ pub fn setup_fold<R: RngCore + CryptoRng>(
         // See `setup_non_genesis`.
         previous_proof: Some(SpendStepCircuit::dummy_wrap_proof()),
         input: 0,
-        vpk: None,
         occurrences: Vec::new(),
         vk_hash: None,
     };
@@ -1361,8 +1244,7 @@ mod tests {
     use super::*;
     use ark_relations::r1cs::{ConstraintSystem, SynthesisMode};
     use cloakkchain_lib::{
-        check_spend, derive_coin_signing_key, encrypt_tx, genesis_sk, sign_coin_message, verify_coin_signature,
-        BoardEntry, History, Transaction,
+        check_spend, coin_tag, encrypt_tx, genesis_sk, BoardEntry, History, Transaction,
     };
 
     fn owner(seed: u64) -> (OwnerScalar, OwnerPk) {
@@ -1379,7 +1261,6 @@ mod tests {
     struct Posted {
         entry: BoardEntry,
         pv: SpendPublicValues,
-        vpks: Vec<OwnerPk>,
         core: SpendCoreWitness,
     }
 
@@ -1413,19 +1294,18 @@ mod tests {
         let real: Vec<Fr> = outputs.iter().map(Coin::commitment).collect();
         let padded = pad_outputs(&real);
         let pv = check_spend(&sk, inputs, outputs, &padded, &anchor, &nonmemberships, parents).unwrap();
-        let vpks: Vec<OwnerPk> = cms.iter().map(|cm| derive_coin_vpk(&sk, *cm)).collect();
         let tx = Transaction {
             id: id as u64,
             output_commitments: padded.to_vec(),
             note_encs: vec![],
-            vpks: vpks.clone(),
+            tag_keys: cms.iter().map(|cm| derive_tag_key(&sk, *cm)).collect(),
             anchor: anchor.clone(),
             spend_proof: vec![],
         };
         let entry = encrypt_tx(&tx, &cms, &sk, &[[9u8; 32]], [id; 32]);
         let core = SpendCoreWitness::new(sk, inputs, outputs, anchor, &nonmemberships, Fr::from(0u64));
         assert_eq!(core.public_values().as_ref(), Some(&pv), "circuit and oracle must agree on the statement");
-        Posted { entry, pv, vpks, core }
+        Posted { entry, pv, core }
     }
 
     fn junk_copy(nullifier: Fr, seed: u64) -> BoardEntry {
@@ -1435,7 +1315,7 @@ mod tests {
             key_encs: vec![[seed as u8; 32]],
             nullifiers: vec![nullifier],
             output_commitments: vec![Fr::from(seed)],
-            signatures: vec![CoinSignature { c: Fr::from(seed), s: OwnerScalar::from(seed) }],
+            tags: vec![Fr::from(seed)],
         }
     }
 
@@ -1461,7 +1341,7 @@ mod tests {
 
     impl World {
         fn alice_spends(&self, output: &Coin, id: u8) -> Posted {
-            let parent = self.history.parent_witness(0, &self.genesis.pv, &self.genesis.vpks, 1);
+            let parent = self.history.parent_witness(0, &self.genesis.pv, 1);
             post(&self.history, self.alice_sk, &self.alice_coin, std::slice::from_ref(output), 1, Some(&parent), id)
         }
 
@@ -1472,7 +1352,7 @@ mod tests {
         /// What Bob shows about the carrier at `slot`, at the current state.
         fn witness_for(&self, slot: usize, carrier: &Posted) -> (ParentWitness, Fr) {
             let size = self.history.len();
-            let witness = self.history.parent_witness(slot, &carrier.pv, &carrier.vpks, size);
+            let witness = self.history.parent_witness(slot, &carrier.pv, size);
             (witness, self.history.anchor_at(size).unwrap().board_root)
         }
     }
@@ -1523,26 +1403,25 @@ mod tests {
     }
 
     /// Evaluate a fold of `occurrences`, in a batch of `slots`, over input 0 of
-    /// `statement` under `vpk` — see [`fold_input_result`].
-    fn fold_result(statement: &StepStatement, vpk: &OwnerPk, occurrences: &[Occurrence], slots: usize) -> (bool, Fr) {
-        fold_input_result(statement, 0, vpk, occurrences, slots)
+    /// `statement`, under its tag key — see [`fold_input_result`].
+    fn fold_result(statement: &StepStatement, occurrences: &[Occurrence], slots: usize) -> (bool, Fr) {
+        fold_input_result(statement, 0, occurrences, slots)
     }
 
     /// Evaluate a fold of `occurrences`, in a batch of `slots`, over input
-    /// `input` of `statement` under `vpk`. Returns whether it holds, and the
+    /// `input` of `statement`, under its tag key. Returns whether it holds, and the
     /// head it leads to, which must match the native one; checks totality like
     /// `parent_checks_with_heads`.
     fn fold_input_result(
         statement: &StepStatement,
         input: usize,
-        vpk: &OwnerPk,
         occurrences: &[Occurrence],
         slots: usize,
     ) -> (bool, Fr) {
         let cs = ConstraintSystem::<Fr>::new_ref();
         let pv = parent_public_vars(cs.clone(), statement);
         let target = FoldTarget::input(&pv, input);
-        let (ok, head) = fold_batch(cs.clone(), Some(vpk), occurrences, slots, &pv.output_commitments, &target).unwrap();
+        let (ok, head) = fold_batch(cs.clone(), occurrences, slots, &pv.output_commitments, &target).unwrap();
         assert!(cs.is_satisfied().unwrap(), "must evaluate to false, never become unsatisfiable");
         let head = head.value().unwrap();
         let native = statement.folded(input, occurrences, Fr::from(0u64)).window_heads[input];
@@ -1557,7 +1436,7 @@ mod tests {
         let mut statement = StepStatement::of_spend(witness.public_values.clone(), Fr::from(0u64));
         let mut all_ok = true;
         for chunk in witness.windows[input].occurrences.chunks(batch) {
-            let (ok, head) = fold_input_result(&statement, input, &witness.vpks[input], chunk, batch);
+            let (ok, head) = fold_input_result(&statement, input, chunk, batch);
             all_ok &= ok;
             statement.window_heads[input] = head;
         }
@@ -1651,7 +1530,7 @@ mod tests {
             id: 1,
             output_commitments: vec![w.bob_coin.commitment()],
             note_encs: vec![],
-            vpks: alice.vpks.clone(),
+            tag_keys: alice.pv.tag_keys.clone(),
             anchor: alice.pv.anchor.clone(),
             spend_proof: vec![],
         };
@@ -1662,56 +1541,18 @@ mod tests {
         assert!(parent_checks_result(&witness, w.bob_coin.commitment(), root));
     }
 
-    // ---- signatures ---------------------------------------------------------
+    // ---- tags ---------------------------------------------------------------
 
-    fn signature_result(vpk: &OwnerPk, msg: Fr, sig: &CoinSignature) -> bool {
+    #[test]
+    fn tag_gadget_matches_native() {
+        let (sk, pk) = owner(1);
+        let cm = coin(1, 5, pk).commitment();
+        let (tk, sn, oh) = (derive_tag_key(&sk, cm), Fr::from(7u64), Fr::from(8u64));
         let cs = ConstraintSystem::<Fr>::new_ref();
-        let key = CoinKeyVar::new_witness(cs.clone(), Some(vpk)).unwrap();
-        let msg_var = Fp::new_witness(cs.clone(), || Ok(msg)).unwrap();
-        let sig_var = CoinSignatureVar::new_witness(cs.clone(), Some(sig)).unwrap();
-        let ok = sig_var.verify(cs.clone(), &key, &key.powers().unwrap(), &msg_var).unwrap();
-        assert!(cs.is_satisfied().unwrap(), "must evaluate to false, never become unsatisfiable");
-        ok.value().unwrap()
-    }
-
-    #[test]
-    fn signature_gadget_matches_native_verification() {
-        let (sk, pk) = owner(1);
-        let cm = coin(1, 5, pk).commitment();
-        let vsk = derive_coin_signing_key(&sk, cm);
-        let vpk = derive_coin_vpk(&sk, cm);
-        let msg = Fr::from(77u64);
-        let good = sign_coin_message(&vsk, msg);
-
-        assert!(signature_result(&vpk, msg, &good));
-        assert!(!signature_result(&vpk, msg + Fr::from(1u64), &good));
-        assert!(!signature_result(&derive_coin_vpk(&sk, cm + Fr::from(1u64)), msg, &good));
-    }
-
-    /// The trap: junk signatures, including the scalars at the edge of
-    /// `scalar_mul_le`'s incomplete additions, must all evaluate to false.
-    #[test]
-    fn signature_gadget_is_total_on_junk() {
-        let (sk, pk) = owner(1);
-        let cm = coin(1, 5, pk).commitment();
-        let vpk = derive_coin_vpk(&sk, cm);
-        let msg = Fr::from(77u64);
-        let x = OwnerScalar::from_le_bytes_mod_order(&derive_coin_signing_key(&sk, cm).into_bigint().to_bytes_le());
-        let c = Fr::from(5u64);
-        let cases = [
-            (Fr::from(0u64), OwnerScalar::from(0u64)), // every point at infinity
-            (Fr::from(1u64), OwnerScalar::from(0u64)),
-            (Fr::from(0u64), OwnerScalar::from(1u64)),
-            (Fr::from(2u64), OwnerScalar::from(2u64)),
-            (-Fr::from(1u64), -OwnerScalar::from(1u64)), // the largest scalars
-            (-Fr::from(2u64), -OwnerScalar::from(2u64)),
-            (c, OwnerScalar::from(5u64) * x),            // R is exactly infinity, so the result is (0, 0)
-        ];
-        for (c, s) in cases {
-            let sig = CoinSignature { c, s };
-            assert!(!verify_coin_signature(&vpk, msg, &sig));
-            assert!(!signature_result(&vpk, msg, &sig), "c={c}, s={s}");
-        }
+        let var = |x: Fr| Fp::new_witness(cs.clone(), || Ok(x)).unwrap();
+        let tag = coin_tag_var(cs.clone(), &var(tk), &var(sn), &var(oh)).unwrap();
+        assert_eq!(tag.value().unwrap(), coin_tag(tk, sn, oh));
+        assert!(cs.is_satisfied().unwrap());
     }
 
     #[test]
@@ -1721,10 +1562,6 @@ mod tests {
         let cs = ConstraintSystem::<Fr>::new_ref();
         let var = LeafOpeningVar::new_witness(cs.clone(), Some(opening)).unwrap();
         assert_eq!(var.hash(cs.clone()).unwrap().value().unwrap(), opening.hash());
-
-        let vpk = owner(5).1;
-        let key = CoinKeyVar::new_witness(cs.clone(), Some(&vpk)).unwrap();
-        assert_eq!(key.hash(cs).unwrap().value().unwrap(), hash_vpk(&vpk));
     }
 
     // ---- parent checks and folds, against the native oracle's scenarios ------
@@ -1796,32 +1633,37 @@ mod tests {
         let (witness, _) = w.witness_for(slot, &alice);
         let statement = StepStatement::of_spend(witness.public_values.clone(), Fr::from(0u64));
         let occurrences = &witness.windows[0].occurrences;
-        assert!(fold_result(&statement, &witness.vpks[0], occurrences, 1).0);
-        // Under some other key every signature is "invalid", so a double-spend
-        // would look like junk. The statement's `vpk_hash` rules that out.
-        assert!(!fold_result(&statement, &owner(7).1, occurrences, 1).0);
+        assert!(fold_result(&statement, occurrences, 1).0);
+        // A real double-spend among the occurrences fails under the
+        // statement's key...
+        let double = Occurrence {
+            outputs_hash: Fr::from(9u64),
+            tag: coin_tag(witness.public_values.tag_keys[0], w.alice_nullifier(), Fr::from(9u64)),
+        };
+        assert!(!fold_result(&statement, &[double.clone()], 1).0);
+        // ...but under some other key every tag is "invalid", so it would look
+        // like junk. The statement pins the key, which rules that out.
+        let mut other_key = statement.clone();
+        other_key.public_values.tag_keys[0] = Fr::from(7u64);
+        assert!(fold_result(&other_key, &[double], 1).0);
     }
 
-    /// Junk signatures at the scalar edges, inside a fold: the step evaluates,
-    /// it never becomes unsatisfiable.
+    /// Junk tags inside a fold: the step evaluates, it never becomes
+    /// unsatisfiable.
     #[test]
     fn fold_is_total_on_junk() {
         let w = world();
         let alice = w.alice_spends(&w.bob_coin, 1);
         let statement = StepStatement::of_spend(alice.pv.clone(), Fr::from(0u64));
-        for (c, s) in [
-            (Fr::from(0u64), OwnerScalar::from(0u64)),
-            (-Fr::from(1u64), -OwnerScalar::from(1u64)),
-            (Fr::from(1u64), OwnerScalar::from(1u64)),
-        ] {
+        for tag in [Fr::from(0u64), -Fr::from(1u64), Fr::from(1u64)] {
             let occurrence = LeafOpening::new(
                 0,
-                &BoardEntry { signatures: vec![CoinSignature { c, s }], ..junk_copy(w.alice_nullifier(), 1) },
+                &BoardEntry { tags: vec![tag], ..junk_copy(w.alice_nullifier(), 1) },
                 Fr::from(0u64),
                 Fr::from(0u64),
             )
             .occurrence(0);
-            assert!(fold_result(&statement, &alice.vpks[0], &[occurrence], 2).0);
+            assert!(fold_result(&statement, &[occurrence], 2).0);
         }
     }
 
@@ -1864,22 +1706,22 @@ mod tests {
     }
 
     #[test]
-    fn invalid_parent_signature_fails() {
+    fn invalid_parent_tag_fails() {
         let mut w = world();
         let mut alice = w.alice_spends(&w.bob_coin, 1);
-        alice.entry.signatures[0] = CoinSignature { c: Fr::from(1u64), s: OwnerScalar::from(1u64) };
+        alice.entry.tags[0] = Fr::from(1u64);
         let slot = w.history.append(&alice.entry);
         let (witness, root) = w.witness_for(slot, &alice);
         assert!(!parent_checks_result(&witness, w.bob_coin.commitment(), root));
     }
 
     #[test]
-    fn fake_parent_vpk_fails() {
+    fn fake_parent_tag_key_fails() {
         let mut w = world();
         let alice = w.alice_spends(&w.bob_coin, 1);
         let slot = w.history.append(&alice.entry);
         let (mut witness, root) = w.witness_for(slot, &alice);
-        witness.vpks[0] = owner(7).1;
+        witness.public_values.tag_keys[0] = Fr::from(7u64);
         assert!(!parent_checks_result(&witness, w.bob_coin.commitment(), root));
     }
 
@@ -1940,8 +1782,8 @@ mod tests {
         let mint = post(&w.history, genesis_sk(), &coin(6, 50, genesis_pk()), &[second_coin.clone()], 1, None, 7);
         w.history.append(&mint.entry);
         let parents = [
-            w.history.parent_witness(0, &w.genesis.pv, &w.genesis.vpks, 2),
-            w.history.parent_witness(1, &mint.pv, &mint.vpks, 2),
+            w.history.parent_witness(0, &w.genesis.pv, 2),
+            w.history.parent_witness(1, &mint.pv, 2),
         ];
         let both = [w.alice_coin.clone(), second_coin.clone()];
         let alice = post_inputs(&w.history, w.alice_sk, &both, &[coin(3, 150, owner(2).1)], 2, &parents, 1);
@@ -1969,9 +1811,9 @@ mod tests {
         let core = &mut c.core;
         core.input_coins[1] = core.input_coins[0].clone();
         core.own_nullifier_nonmembership[1] = core.own_nullifier_nonmembership[0].clone();
-        let (sns, vpks) = (core.nullifiers.unwrap(), core.vpk_hashes.unwrap());
+        let (sns, tks) = (core.nullifiers.unwrap(), core.tag_keys.unwrap());
         core.nullifiers = Some([sns[0], sns[0]]);
-        core.vpk_hashes = Some([vpks[0], vpks[0]]);
+        core.tag_keys = Some([tks[0], tks[0]]);
         let value = core.input_coins[0].as_ref().unwrap().value;
         let mut doubled = core.output_coins[0].clone().unwrap();
         doubled.value = 2 * value;
@@ -1989,9 +1831,9 @@ mod tests {
         let mut sn = genesis_circuit();
         sn.core.nullifiers.as_mut().unwrap()[1] = Fr::from(5u64);
         assert!(!satisfied(sn));
-        let mut vpk = genesis_circuit();
-        vpk.core.vpk_hashes.as_mut().unwrap()[1] = hash_vpk(&owner(7).1);
-        assert!(!satisfied(vpk));
+        let mut tk = genesis_circuit();
+        tk.core.tag_keys.as_mut().unwrap()[1] = Fr::from(7u64);
+        assert!(!satisfied(tk));
     }
 
     #[test]
@@ -2005,18 +1847,18 @@ mod tests {
         assert!(parent_checks_result(&witness, commitment, root));
 
         let mut wrong_key = witness.clone();
-        wrong_key.vpks[1] = owner(7).1;
+        wrong_key.public_values.tag_keys[1] = Fr::from(7u64);
         assert!(!parent_checks_result(&wrong_key, commitment, root));
 
         // A proof claiming only the first input can't stand for this entry.
         let mut one_input = witness.clone();
         one_input.public_values.nullifiers.truncate(1);
-        one_input.public_values.vpk_hashes.truncate(1);
+        one_input.public_values.tag_keys.truncate(1);
         assert!(!parent_checks_result(&one_input, commitment, root));
 
-        // A broken second signature, on an otherwise identical carrier.
+        // A broken second tag, on an otherwise identical carrier.
         let mut broken = alice.clone();
-        broken.entry.signatures[1] = CoinSignature { c: Fr::from(1u64), s: OwnerScalar::from(1u64) };
+        broken.entry.tags[1] = Fr::from(1u64);
         let broken_slot = w.history.append(&broken.entry);
         let (witness, root) = w.witness_for(broken_slot, &broken);
         assert!(!parent_checks_result(&witness, commitment, root));
@@ -2050,7 +1892,7 @@ mod tests {
     fn double_spend_of_the_second_input_cannot_be_folded() {
         let mut w = world();
         let (alice, second_coin, mint) = two_coins(&mut w);
-        let second_mint_witness = w.history.parent_witness(1, &mint.pv, &mint.vpks, 2);
+        let second_mint_witness = w.history.parent_witness(1, &mint.pv, 2);
         let alone = post(&w.history, w.alice_sk, &second_coin, &[coin(8, 50, owner(3).1)], 2, Some(&second_mint_witness), 2);
         w.history.append(&alone.entry);
         let slot = w.history.append(&alice.entry);
@@ -2113,15 +1955,15 @@ mod tests {
     }
 
     #[test]
-    fn serial_number_and_vpk_must_be_correctly_derived() {
+    fn serial_number_and_tag_key_must_be_correctly_derived() {
         let mut wrong_sn = genesis_circuit();
         wrong_sn.core.nullifiers = Some(pad_inputs(&[Fr::from(1u64)]));
         assert!(!satisfied(wrong_sn));
 
-        // The binding that stops a spender from handing over a fake `vpk`.
-        let mut wrong_vpk = genesis_circuit();
-        wrong_vpk.core.vpk_hashes = Some(pad_inputs(&[hash_vpk(&owner(7).1)]));
-        assert!(!satisfied(wrong_vpk));
+        // The binding that stops a spender from handing over a fake tag key.
+        let mut wrong_tk = genesis_circuit();
+        wrong_tk.core.tag_keys = Some(pad_inputs(&[Fr::from(7u64)]));
+        assert!(!satisfied(wrong_tk));
     }
 
     #[test]
@@ -2216,7 +2058,6 @@ mod tests {
             let fold = FoldCircuit {
                 previous: Some(previous.clone()),
                 input,
-                vpk: Some(alice.vpks[0]),
                 occurrences: witness.windows[0].occurrences[..occurrences].to_vec(),
                 vk_hash: Some(Fr::from(1u64)),
                 ..fold_circuit_for_counting()
@@ -2253,7 +2094,6 @@ mod tests {
             previous: None,
             previous_proof: Some(SpendStepCircuit::dummy_wrap_proof()),
             input: 0,
-            vpk: None,
             occurrences: Vec::new(),
             vk_hash: None,
         }
@@ -2270,14 +2110,10 @@ mod tests {
     #[test]
     fn report_constraint_costs() {
         let cs = setup_mode_cs();
-        let vpk = CoinKeyVar::new_witness(cs.clone(), None).unwrap();
         let msg = Fp::new_witness(cs.clone(), || Ok(Fr::from(0u64))).unwrap();
         let before = cs.num_constraints();
-        let powers = vpk.powers().unwrap();
-        let shared = cs.num_constraints() - before;
-        let before = cs.num_constraints();
-        let _ = CoinSignatureVar::new_witness(cs.clone(), None).unwrap().verify(cs.clone(), &vpk, &powers, &msg).unwrap();
-        let signature = cs.num_constraints() - before;
+        let _ = coin_tag_var(cs.clone(), &msg, &msg, &msg).unwrap();
+        let tag = cs.num_constraints() - before;
 
         let zero_pv = |cs: &ConstraintSystemRef<Fr>| {
             let zeros: Vec<Fp> = (0..SPEND_PUBLIC_INPUT_COUNT)
@@ -2290,7 +2126,7 @@ mod tests {
             let cs = setup_mode_cs();
             let pv = zero_pv(&cs);
             let before = cs.num_constraints();
-            let _ = fold_batch(cs.clone(), None, &[], slots, &pv.output_commitments, &FoldTarget::input(&pv, 0)).unwrap();
+            let _ = fold_batch(cs.clone(), &[], slots, &pv.output_commitments, &FoldTarget::input(&pv, 0)).unwrap();
             cs.num_constraints() - before
         };
         let per_slot = batch_of(2) - batch_of(1);
@@ -2315,8 +2151,7 @@ mod tests {
         let fold_cs = setup_mode_cs();
         fold_circuit_for_counting().generate_constraints(fold_cs.clone()).unwrap();
 
-        println!("key doublings (shared): {shared}");
-        println!("one signature check:    {signature}");
+        println!("one tag check:          {tag}");
         println!("one fold slot:          {per_slot}");
         println!("window opening:         {window}");
         println!("parent checks in total: {parent}");
@@ -2520,7 +2355,7 @@ mod tests {
             fold_vk_hash,
             input_parent_proofs: std::array::from_fn(|_| Some(wrap_genesis.proof.clone())),
             input_parent_statements: std::array::from_fn(|i| (i == 0).then(|| genesis_statement.clone())),
-            input_parents: std::array::from_fn(|i| (i == 0).then(|| w.history.parent_witness(0, &w.genesis.pv, &w.genesis.vpks, 1))),
+            input_parents: std::array::from_fn(|i| (i == 0).then(|| w.history.parent_witness(0, &w.genesis.pv, 1))),
         };
         // A spend can't treat a parent's VK as acceptable unless it's one of
         // the deployment's.
@@ -2538,7 +2373,7 @@ mod tests {
         }
         let slot = w.history.append(&alice.entry);
         let size = w.history.len();
-        let parent = w.history.parent_witness(slot, &alice.pv, &alice.vpks, size);
+        let parent = w.history.parent_witness(slot, &alice.pv, size);
         assert_eq!(parent.windows[0].occurrences.len() as u64, COPIES);
 
         // Bob folds the copies into Alice's statement: two, then one.
@@ -2548,7 +2383,6 @@ mod tests {
                 previous: Some(latest_statement.clone()),
                 previous_proof: Some(latest.proof.clone()),
                 input: 0,
-                vpk: Some(alice.vpks[0]),
                 occurrences: batch.to_vec(),
                 vk_hash: Some(fold_vk_hash),
             };
@@ -2640,7 +2474,7 @@ mod tests {
             input_parent_proofs: std::array::from_fn(|i| Some(mints[i].0 .1.proof.clone())),
             input_parent_statements: std::array::from_fn(|i| Some(mints[i].0 .0.clone())),
             input_parents: std::array::from_fn(|i| {
-                Some(w.history.parent_witness(mints[i].1, &mints[i].2.pv, &mints[i].2.vpks, 2))
+                Some(w.history.parent_witness(mints[i].1, &mints[i].2.pv, 2))
             }),
         };
         // Swapping the parents makes each input's coin unaccounted for.
@@ -2662,7 +2496,7 @@ mod tests {
         }
         let slot = w.history.append(&alice.entry);
         let size = w.history.len();
-        let parent = w.history.parent_witness(slot, &alice.pv, &alice.vpks, size);
+        let parent = w.history.parent_witness(slot, &alice.pv, size);
         assert!(parent.windows[0].occurrences.is_empty());
         assert_eq!(parent.windows[1].occurrences.len(), 2);
 
@@ -2671,7 +2505,6 @@ mod tests {
             previous: Some(latest_statement.clone()),
             previous_proof: Some(latest.proof.clone()),
             input: 1,
-            vpk: Some(alice.vpks[1]),
             occurrences: parent.windows[1].occurrences.clone(),
             vk_hash: Some(fold_vk_hash),
         };
