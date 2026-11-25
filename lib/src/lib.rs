@@ -1819,7 +1819,10 @@ mod tests {
         let w = world();
         let s = w.alice_spends(&w.bob_coin, 1, 1).unwrap();
         assert_eq!(s.tx.note_encs[0].len(), NOTE_LEN);
-        let plaintext = s.tx.to_bytes();
+        // The stand-in proof here *is* the encoded public values (see
+        // `proof_ok`), outputs and anchor included; a real proof isn't.
+        let without_proof = Transaction { spend_proof: vec![], ..s.tx.clone() };
+        let plaintext = without_proof.to_bytes();
         let fr_bytes = |x: Fr| {
             let mut out = Vec::new();
             x.serialize_compressed(&mut out).unwrap();
@@ -1830,7 +1833,8 @@ mod tests {
         assert!(!contains(fr_bytes(s.entry.output_commitments[0])));
         assert!(!contains(fr_bytes(s.pv.anchor.board_root)));
         assert!(!contains(fr_bytes(s.pv.anchor.nullifier_root)));
-        assert_eq!(Transaction::from_bytes(&plaintext), Some(s.tx.clone()));
+        assert_eq!(Transaction::from_bytes(&plaintext), Some(without_proof));
+        assert_eq!(Transaction::from_bytes(&s.tx.to_bytes()), Some(s.tx.clone()));
     }
 
     #[test]
