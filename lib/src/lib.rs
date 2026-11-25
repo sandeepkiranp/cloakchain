@@ -198,25 +198,58 @@ pub fn coin_tag(tag_key: Fr, nullifier: Fr, outputs_hash: Fr) -> Fr {
     poseidon_hash(&[Fr::from(TAG_DOMAIN), tag_key, nullifier, outputs_hash])
 }
 
-/// A coin: value `v`, owner public key `pk`, plus masking randomness `r`.
+/// A coin: value `v`, owner public key `pk`, and a 32-byte `seed` (the
+/// paper's `sd`) from which its masking randomness `r` is derived.
 /// Commitment cn = Poseidon(v, r, pk.x, pk.y) — binds the coin to its
 /// intended owner, so a coin created for Alice cannot be claimed by Bob even
-/// if he knows the value/rand (analogous to how Zcash embeds the recipient
+/// if he knows the value/seed (analogous to how Zcash embeds the recipient
 /// address in cm).
+///
+/// Only `(value, seed)` travel to the recipient, see [`build_note_enc`]: the
+/// recipient supplies its own `pk`, and `r` follows from the seed. Circuits
+/// only ever see `r` (as a witness), so deriving it off-circuit changes no
+/// constraint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, CanonicalSerialize, CanonicalDeserialize)]
 pub struct Coin {
     pub value: u64,
-    #[serde(with = "field_serde")]
-    pub rand: Fr,
+    pub seed: [u8; 32],
     #[serde(with = "field_serde")]
     pub owner_pk: OwnerPk,
 }
 
+/// Domain separator for [`coin_rand`].
+const COIN_RAND_DOMAIN: [u8; 8] = *b"CLOAKCR1";
+
+/// A coin's masking randomness from its seed: 96 bytes of SHA-256 output
+/// reduced into `Fr`, statistically close to uniform.
+pub fn coin_rand(seed: &[u8; 32]) -> Fr {
+    let mut bytes = Vec::with_capacity(96);
+    for block in 0u8..3 {
+        let mut h = Sha256::new();
+        h.update(COIN_RAND_DOMAIN);
+        h.update([block]);
+        h.update(seed);
+        bytes.extend_from_slice(&h.finalize());
+    }
+    Fr::from_le_bytes_mod_order(&bytes)
+}
+
 impl Coin {
+    pub fn rand(&self) -> Fr {
+        coin_rand(&self.seed)
+    }
+
     pub fn commitment(&self) -> Fr {
         let (px, py) = owner_pk_to_field_pair(&self.owner_pk);
-        poseidon_hash(&[Fr::from(self.value), self.rand, px, py])
+        poseidon_hash(&[Fr::from(self.value), self.rand(), px, py])
     }
+}
+
+/// The compact encoding of everything hidden or posted: bincode with varint
+/// integers and length prefixes, so a field element costs its 96 bytes plus
+/// one, not plus eight.
+fn compact() -> impl bincode::Options {
+    bincode::DefaultOptions::new()
 }
 
 /// Input coins a spend may consume. Fixed per deployment, since it sets the
@@ -242,34 +275,39 @@ pub const MAX_INPUTS: usize = 2;
 /// transaction already holds the real input `Coin`s, so `encrypt_tx` takes them
 /// as a direct parameter instead of reading them back out of a stored field.
 ///
-/// `tag_keys` and `anchor` stay inside the ciphertext so that nothing posted
-/// can be matched against real roots or linked between spends — see
+/// `tag_keys` and `anchor_size` stay inside the ciphertext so that nothing
+/// posted can be matched against real roots or linked between spends — see
 /// `BoardEntry`. A recipient checks both in [`check_receipt`].
+///
+/// Nothing the recipient already has is repeated here: the output commitments
+/// are public on the `BoardEntry`, the anchor's roots follow from the
+/// recipient's own replay of the history at `anchor_size`, and each note
+/// carries only its coin's value and seed.
 ///
 /// `spend_proof` is attached after proving and the whole struct re-encrypted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transaction {
-    pub id: u64,
-    /// Commitments to the new coins (same index as note_encs).
-    #[serde(with = "field_serde")]
-    pub output_commitments: Vec<Fr>,
-    /// `note_encs[i]` = `encrypt(output_coin_i, pair_key(sender, recipient_i))`.
+    /// `note_encs[i]` encrypts output `i`'s value and seed, see
+    /// [`build_note_enc`]; same index as `BoardEntry::output_commitments`.
     pub note_encs: Vec<Vec<u8>>,
     /// Each input coin's tag key, see [`derive_tag_key`], in input order. Only
     /// the recipient learns these: they let it check the tags of this entry and
     /// of every copy of its serial numbers.
     #[serde(with = "field_serde")]
     pub tag_keys: Vec<Fr>,
-    /// The history state this transaction's proof is checked against.
-    pub anchor: Anchor,
+    /// The size of the history state this transaction's proof is checked
+    /// against (the paper's `T`). Its roots are the recipient's to recompute.
+    pub anchor_size: u64,
     pub spend_proof: Vec<u8>,
 }
 
 impl Transaction {
-    /// `cn` was received in this tx if it is among the output commitments.
-    /// Recipient ownership is already encoded inside the commitment itself.
-    pub fn receives_coin(&self, cn: &Fr) -> bool {
-        self.output_commitments.contains(cn)
+    pub fn to_bytes(&self) -> Vec<u8> {
+        bincode::Options::serialize(compact(), self).expect("Transaction is always serializable")
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        bincode::Options::deserialize(compact(), bytes).ok()
     }
 }
 
@@ -288,15 +326,13 @@ impl Transaction {
 // the recipient's private key can recover it. The sender is never identified:
 // the recipient only uses their own sk and the ephemeral public key `ek_pk`.
 //
-// Note data (coin value/rand) for output i is encrypted with a key derived
+// Note data (coin value and seed) for output i is encrypted with a key derived
 // from the session key: `note_key_i = H(session_key || i || NOTE_SALT)`. The
 // recipient decrypts the transaction ciphertext first (giving session_key), then
-// tries each index to find their coin.
+// tries each index to find the coin whose commitment it opens.
 
 /// Magic tag embedded in the transaction ciphertext.
 const MAGIC_TAG: [u8; 8] = *b"CLOAKTX1";
-/// Magic tag embedded in each note encryption.
-const NOTE_MAGIC: [u8; 8] = *b"CLOAKNT1";
 /// Salt for deriving the ephemeral key from the session key.
 pub const EK_SALT: [u8; 8] = *b"CLOAKEK1";
 /// Salt for the X25519 shared-secret → wrapping-key derivation.
@@ -368,7 +404,7 @@ fn wrapping_key(shared: &[u8; 32]) -> [u8; 32] {
 /// carriers. Each wallet computes them from its own replay, see [`History`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardEntry {
-    /// `xor_with_keystream(session_key, MAGIC_TAG || bincode(tx))`.
+    /// `xor_with_keystream(session_key, MAGIC_TAG || tx.to_bytes())`.
     pub ciphertext: Vec<u8>,
     /// The ephemeral X25519 public key — 32 bytes, looks random.
     /// Recipients compute `X25519(recipient_sk, ek_pk)` to get the shared secret.
@@ -394,6 +430,17 @@ pub struct BoardEntry {
 impl BoardEntry {
     pub fn outputs_hash(&self) -> Fr {
         poseidon_hash(&self.output_commitments)
+    }
+
+    /// `cn` was received in this entry if it is among the output commitments.
+    /// Recipient ownership is already encoded inside the commitment itself.
+    pub fn receives_coin(&self, cn: &Fr) -> bool {
+        self.output_commitments.contains(cn)
+    }
+
+    /// The bytes posted for this entry.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        bincode::Options::serialize(compact(), self).expect("BoardEntry is always serializable")
     }
 
     /// The inputs a wallet replays from this entry, whatever was posted: at
@@ -430,6 +477,7 @@ pub struct PostedInput {
 /// coin's tag key.
 pub fn encrypt_tx(
     tx: &Transaction,
+    output_commitments: &[Fr],
     input_commitments: &[Fr],
     sender_sk: &OwnerScalar,
     recipient_pks: &[[u8; 32]],
@@ -442,9 +490,8 @@ pub fn encrypt_tx(
     let ek_pk = *X25519PublicKey::from(&ek_sk).as_bytes();
 
     // Encrypt the transaction body.
-    let tx_bytes = bincode::serialize(tx).expect("Transaction is always serializable");
     let mut plaintext = MAGIC_TAG.to_vec();
-    plaintext.extend_from_slice(&tx_bytes);
+    plaintext.extend_from_slice(&tx.to_bytes());
     let ciphertext = xor_with_keystream(&session_key, &plaintext);
 
     // Wrap the session key for each recipient using X25519 ECDH.
@@ -459,7 +506,7 @@ pub fn encrypt_tx(
         enc
     }).collect();
 
-    let outputs_hash = poseidon_hash(&tx.output_commitments);
+    let outputs_hash = poseidon_hash(output_commitments);
     let nullifiers: Vec<Fr> = input_commitments.iter().map(|cm| derive_nullifier(*cm, sender_sk)).collect();
     let tags = input_commitments
         .iter()
@@ -472,7 +519,7 @@ pub fn encrypt_tx(
         ek_pk,
         key_encs,
         nullifiers,
-        output_commitments: tx.output_commitments.clone(),
+        output_commitments: output_commitments.to_vec(),
         tags,
     }
 }
@@ -499,7 +546,7 @@ pub fn scan_entry(
         if entry.ciphertext.len() <= 8 { continue; }
         let tx_bytes = xor_with_keystream(&session_key, &entry.ciphertext);
         if tx_bytes[..8] != MAGIC_TAG { continue; }
-        if let Ok(tx) = bincode::deserialize::<Transaction>(&tx_bytes[8..]) {
+        if let Some(tx) = Transaction::from_bytes(&tx_bytes[8..]) {
             return Some(tx);
         }
     }
@@ -529,32 +576,48 @@ pub fn recover_session_key(owner_sk: &[u8; 32], entry: &BoardEntry) -> Option<[u
     None
 }
 
-/// Encrypt a coin as output note `index` of a transaction.
-/// `note_key = H(session_key || index || NOTE_SALT)` — derived from the session key.
-pub fn build_note_enc(session_key: &[u8; 32], index: usize, coin: &Coin) -> Vec<u8> {
+/// The length of a note: the coin's value (8 bytes) and seed (32 bytes).
+pub const NOTE_LEN: usize = 8 + 32;
+
+fn note_key(session_key: &[u8; 32], index: usize) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(session_key);
     h.update((index as u64).to_le_bytes());
     h.update(NOTE_SALT);
-    let mut note_key = [0u8; 32];
-    note_key.copy_from_slice(&h.finalize());
-    let coin_bytes = bincode::serialize(coin).expect("Coin is always serializable");
-    let mut payload = NOTE_MAGIC.to_vec();
-    payload.extend_from_slice(&coin_bytes);
-    xor_with_keystream(&note_key, &payload)
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&h.finalize());
+    key
 }
 
-/// Decrypt note at `index` — returns the `Coin` if the session key is correct.
-pub fn decrypt_note(session_key: &[u8; 32], index: usize, note_enc: &[u8]) -> Option<Coin> {
-    let mut h = Sha256::new();
-    h.update(session_key);
-    h.update((index as u64).to_le_bytes());
-    h.update(NOTE_SALT);
-    let mut note_key = [0u8; 32];
-    note_key.copy_from_slice(&h.finalize());
-    let dec = xor_with_keystream(&note_key, note_enc);
-    if dec.len() <= 8 || dec[..8] != NOTE_MAGIC { return None; }
-    bincode::deserialize(&dec[8..]).ok()
+/// Encrypt a coin as output note `index` of a transaction, under
+/// `note_key = H(session_key || index || NOTE_SALT)`. Only the value and seed
+/// go in: the recipient knows its own key, and `r` follows from the seed.
+pub fn build_note_enc(session_key: &[u8; 32], index: usize, coin: &Coin) -> Vec<u8> {
+    let mut payload = coin.value.to_le_bytes().to_vec();
+    payload.extend_from_slice(&coin.seed);
+    xor_with_keystream(&note_key(session_key, index), &payload)
+}
+
+/// Decrypt note `index` as a coin owned by `owner_pk`, and return it only if
+/// it opens `commitment` (the entry's output commitment at `index`). That
+/// check replaces a magic value: a wrong key, index or owner fails it.
+pub fn decrypt_note(
+    session_key: &[u8; 32],
+    index: usize,
+    note_enc: &[u8],
+    owner_pk: &OwnerPk,
+    commitment: Fr,
+) -> Option<Coin> {
+    if note_enc.len() != NOTE_LEN {
+        return None;
+    }
+    let dec = xor_with_keystream(&note_key(session_key, index), note_enc);
+    let coin = Coin {
+        value: u64::from_le_bytes(dec[..8].try_into().ok()?),
+        seed: dec[8..].try_into().ok()?,
+        owner_pk: *owner_pk,
+    };
+    (coin.commitment() == commitment).then_some(coin)
 }
 
 // ---- Fixed-depth Merkle tree over board entries ------------------------
@@ -1308,14 +1371,13 @@ pub fn check_receipt(
     if *opening != LeafOpening::new(slot, entry, opening.prev_board_root, opening.prev_nullifier_root) {
         return Err("carrier does not match this history's entry at that slot");
     }
-    if tx.output_commitments != entry.output_commitments {
-        return Err("decrypted transaction disagrees with the posted output commitments");
-    }
-
-    let size = tx.anchor.size as usize;
-    if size > slot || history.anchor_at(size).as_ref() != Some(&tx.anchor) {
-        return Err("anchor is not a real state preceding the carrier");
-    }
+    // The anchor's roots aren't sent: they are whatever this replay had at
+    // that size, and the proof only verifies if the sender used the same.
+    let size = tx.anchor_size as usize;
+    let anchor = match history.anchor_at(size) {
+        Some(anchor) if size <= slot => anchor,
+        _ => return Err("anchor is not a real state preceding the carrier"),
+    };
 
     if opening.inputs.is_empty() || tx.tag_keys.len() != opening.inputs.len() {
         return Err("carrier must have one key per posted input");
@@ -1323,7 +1385,7 @@ pub fn check_receipt(
 
     let public_values = SpendPublicValues {
         output_commitments: entry.output_commitments.clone(),
-        anchor: tx.anchor.clone(),
+        anchor,
         nullifiers: opening.inputs.iter().map(|input| input.nullifier).collect(),
         tag_keys: tx.tag_keys.clone(),
     };
@@ -1534,7 +1596,7 @@ mod tests {
     }
 
     fn coin(seed: u8, value: u64, owner_pk: OwnerPk) -> Coin {
-        Coin { value, rand: Fr::from(seed as u64 + 1000), owner_pk }
+        Coin { value, seed: [seed; 32], owner_pk }
     }
 
     /// Everything a spend produces: what got posted, and what a recipient
@@ -1595,14 +1657,12 @@ mod tests {
             out
         };
         let tx = Transaction {
-            id,
             note_encs: outputs.iter().enumerate().map(|(i, c)| build_note_enc(&session_key, i, c)).collect(),
-            output_commitments,
             tag_keys: commitments.iter().map(|cm| derive_tag_key(&sk, *cm)).collect(),
-            anchor,
+            anchor_size: anchor.size,
             spend_proof: pv.encode(),
         };
-        let entry = encrypt_tx(&tx, &commitments, &sk, &[enc_party(9).1], session_key);
+        let entry = encrypt_tx(&tx, &output_commitments, &commitments, &sk, &[enc_party(9).1], session_key);
         Ok(Spend { entry, tx, pv })
     }
 
@@ -1724,7 +1784,7 @@ mod tests {
         w.history.append(&s.entry);
         let opening = w.history.opening(1).unwrap();
 
-        let posted = bincode::serialize(&s.entry).unwrap();
+        let posted = s.entry.to_bytes();
         let contains = |needle: Vec<u8>| posted.windows(needle.len()).any(|window| window == needle);
         let fr_bytes = |x: Fr| {
             let mut out = Vec::new();
@@ -1747,8 +1807,30 @@ mod tests {
         assert_eq!(scan_entry(&enc_party(3).0, &s.entry), None);
 
         let session_key = recover_session_key(&enc_party(9).0, &s.entry).unwrap();
-        assert_eq!(decrypt_note(&session_key, 0, &s.tx.note_encs[0]), Some(w.bob_coin.clone()));
-        assert_eq!(decrypt_note(&session_key, 1, &s.tx.note_encs[0]), None);
+        let (bob_pk, cm) = (w.bob_coin.owner_pk, s.entry.output_commitments[0]);
+        assert_eq!(decrypt_note(&session_key, 0, &s.tx.note_encs[0], &bob_pk, cm), Some(w.bob_coin.clone()));
+        assert_eq!(decrypt_note(&session_key, 1, &s.tx.note_encs[0], &bob_pk, cm), None);
+        // Only the owner's key opens the commitment.
+        assert_eq!(decrypt_note(&session_key, 0, &s.tx.note_encs[0], &owner_party(3).1, cm), None);
+    }
+
+    #[test]
+    fn hidden_payload_repeats_nothing_the_recipient_has() {
+        let w = world();
+        let s = w.alice_spends(&w.bob_coin, 1, 1).unwrap();
+        assert_eq!(s.tx.note_encs[0].len(), NOTE_LEN);
+        let plaintext = s.tx.to_bytes();
+        let fr_bytes = |x: Fr| {
+            let mut out = Vec::new();
+            x.serialize_compressed(&mut out).unwrap();
+            out
+        };
+        let contains = |needle: Vec<u8>| plaintext.windows(needle.len()).any(|window| window == needle);
+        assert!(contains(fr_bytes(s.tx.tag_keys[0])), "sanity: the encoding under test is the right one");
+        assert!(!contains(fr_bytes(s.entry.output_commitments[0])));
+        assert!(!contains(fr_bytes(s.pv.anchor.board_root)));
+        assert!(!contains(fr_bytes(s.pv.anchor.nullifier_root)));
+        assert_eq!(Transaction::from_bytes(&plaintext), Some(s.tx.clone()));
     }
 
     #[test]
@@ -1762,10 +1844,13 @@ mod tests {
         let bob_note = build_note_enc(&session_key, 0, &bob_coin);
         let change_note = build_note_enc(&session_key, 1, &alice_change);
 
-        assert_eq!(decrypt_note(&session_key, 0, &bob_note), Some(bob_coin));
-        assert_eq!(decrypt_note(&session_key, 1, &change_note), Some(alice_change));
-        assert_eq!(decrypt_note(&session_key, 1, &bob_note), None);
-        assert_eq!(decrypt_note(&session_key, 0, &change_note), None);
+        let (bob_cm, change_cm) = (bob_coin.commitment(), alice_change.commitment());
+        assert_eq!(decrypt_note(&session_key, 0, &bob_note, &bob_pk, bob_cm), Some(bob_coin));
+        assert_eq!(decrypt_note(&session_key, 1, &change_note, &alice_pk, change_cm), Some(alice_change));
+        assert_eq!(decrypt_note(&session_key, 1, &bob_note, &bob_pk, bob_cm), None);
+        assert_eq!(decrypt_note(&session_key, 0, &change_note, &alice_pk, change_cm), None);
+        // Bob can decrypt the change note's bytes, but they don't open a coin of his.
+        assert_eq!(decrypt_note(&session_key, 1, &change_note, &bob_pk, change_cm), None);
     }
 
     // ---- history and the occurrence accumulator -----------------------------
@@ -2200,13 +2285,20 @@ mod tests {
         let slot = w.history.append(&alice.entry);
         const BAD_ANCHOR: &str = "anchor is not a real state preceding the carrier";
 
-        let mut fake_root = alice.tx.clone();
-        fake_root.anchor.board_root += Fr::from(1u64);
-        assert_eq!(check_receipt(&w.history, slot, &alice.entry, &fake_root, proof_ok).err(), Some(BAD_ANCHOR));
+        // A real state, but not the one the proof was made against.
+        let mut other_state = alice.tx.clone();
+        other_state.anchor_size = 0;
+        assert_eq!(
+            check_receipt(&w.history, slot, &alice.entry, &other_state, proof_ok).err(),
+            Some("spend proof does not verify"),
+        );
 
         let mut after_carrier = alice.tx.clone();
-        after_carrier.anchor = w.history.anchor_at(slot + 1).unwrap();
+        after_carrier.anchor_size = slot as u64 + 1;
         assert_eq!(check_receipt(&w.history, slot, &alice.entry, &after_carrier, proof_ok).err(), Some(BAD_ANCHOR));
+        let mut beyond_history = alice.tx.clone();
+        beyond_history.anchor_size = 99;
+        assert_eq!(check_receipt(&w.history, slot, &alice.entry, &beyond_history, proof_ok).err(), Some(BAD_ANCHOR));
 
         assert_eq!(
             check_receipt(&w.history, slot, &alice.entry, &alice.tx, |_, _| false).err(),
@@ -2221,12 +2313,6 @@ mod tests {
         assert_eq!(
             check_receipt(&w.history, 9, &alice.entry, &alice.tx, proof_ok).err(),
             Some("carrier's slot is not in this history"),
-        );
-        let mut other_outputs = alice.tx.clone();
-        other_outputs.output_commitments = vec![Fr::from(1u64)];
-        assert_eq!(
-            check_receipt(&w.history, slot, &alice.entry, &other_outputs, proof_ok).err(),
-            Some("decrypted transaction disagrees with the posted output commitments"),
         );
     }
 
