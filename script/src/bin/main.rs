@@ -133,18 +133,19 @@ impl Party {
 }
 
 fn coin(seed: u8, value: u64, owner_pk: OwnerPk) -> Coin {
-    Coin { value, rand: Fr::from(seed as u64 + 1000), owner_pk }
+    Coin { value, seed: [seed; 32], owner_pk }
 }
 
 /// Build a Transaction using X25519 note encryption derived from a
 /// per-transaction session key. Returns `(tx, session_key, recipient_enc_pks)`
-/// — pass to `encrypt_tx`, which tags each input. `tag_keys` and `anchor` go
-/// inside the ciphertext, never on the wire.
+/// — pass to `encrypt_tx`, which tags each input. `tag_keys` and the anchor's
+/// size go inside the ciphertext, never on the wire. `id` only varies the
+/// session key between spends.
 fn make_tx(
     id: u64,
     sender_enc_sk: [u8; 32],
     tag_keys: Vec<Fr>,
-    anchor: Anchor,
+    anchor: &Anchor,
     outputs: &[(Coin, [u8; 32])], // (coin, recipient's X25519 enc_pk)
 ) -> (Transaction, [u8; 32], Vec<[u8; 32]>) {
     use sha2::{Digest, Sha256};
@@ -158,13 +159,12 @@ fn make_tx(
         out
     };
     let recipient_enc_pks: Vec<[u8; 32]> = outputs.iter().map(|(_, rpk)| *rpk).collect();
-    let output_commitments: Vec<Fr> = outputs.iter().map(|(c, _)| c.commitment()).collect();
     let note_encs: Vec<Vec<u8>> = outputs
         .iter()
         .enumerate()
         .map(|(i, (c, _))| cloakkchain_lib::build_note_enc(&session_key, i, c))
         .collect();
-    let tx = Transaction { id, output_commitments, note_encs, tag_keys, anchor, spend_proof: vec![] };
+    let tx = Transaction { note_encs, tag_keys, anchor_size: anchor.size, spend_proof: vec![] };
     (tx, session_key, recipient_enc_pks)
 }
 
@@ -722,11 +722,12 @@ fn prove_spend(
         stats.len() as u64,
         sender.enc_sk,
         commitments.iter().map(|cm| derive_tag_key(&sender.sk_p, *cm)).collect(),
-        statement.public_values.anchor.clone(),
+        &statement.public_values.anchor,
         outputs,
     );
     tx.spend_proof = ark_serialize_bytes(&proof);
-    let entry = encrypt_tx(&tx, &commitments, &sender.sk_p, &recipients, session_key);
+    let output_commitments: Vec<Fr> = outputs.iter().map(|(c, _)| c.commitment()).collect();
+    let entry = encrypt_tx(&tx, &output_commitments, &commitments, &sender.sk_p, &recipients, session_key);
 
     stats.push(ProveStats {
         name: name.into(),
@@ -735,7 +736,7 @@ fn prove_spend(
         prove_secs,
         verify_ms,
         proof_bytes: ark_serialize_len(&proof),
-        entry_bytes: bincode::serialize(&entry).map(|v| v.len()).ok(),
+        entry_bytes: Some(entry.to_bytes().len()),
         peak_mem_kb,
     });
     ProvenSpend { entry, proven: Proven { statement, vk: vk.clone(), proof } }
@@ -836,7 +837,7 @@ fn receive(recipient: &Party, coin: &Coin, spend: &ProvenSpend, slot: usize, his
     let vk = &spend.proven.vk;
     println!("\n--- {} scans slot {slot} ---", recipient.name);
     let tx = scan_entry(&recipient.enc_sk, &spend.entry).expect("the recipient must be able to decrypt its carrier");
-    assert!(tx.receives_coin(&coin.commitment()), "the carrier must transfer the recipient's coin");
+    assert!(spend.entry.receives_coin(&coin.commitment()), "the carrier must transfer the recipient's coin");
     check_receipt(history, slot, &spend.entry, &tx, |public_values, proof_bytes| {
         let proof = Proof::<MNT4_753>::deserialize_compressed(proof_bytes).expect("deserialize proof");
         let inputs = spend_public_inputs(public_values, &[Fr::from(0u64); MAX_INPUTS], Fr::from(0u64), inner_vk_hash(vk));

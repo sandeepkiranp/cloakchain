@@ -369,7 +369,7 @@ impl CoinVar {
         let owner_xy = coin.as_ref().map(|c| owner_pk_to_field_pair(&c.owner_pk));
         Ok(Self {
             value: UInt64::new_witness(cs.clone(), || Ok(coin.as_ref().map(|c| c.value).unwrap_or(0)))?,
-            rand: alloc_fp(cs.clone(), coin.as_ref().map(|c| c.rand))?,
+            rand: alloc_fp(cs.clone(), coin.as_ref().map(|c| c.rand()))?,
             owner_pk_x: alloc_fp(cs.clone(), owner_xy.map(|(x, _)| x))?,
             owner_pk_y: alloc_fp(cs, owner_xy.map(|(_, y)| y))?,
         })
@@ -1253,7 +1253,9 @@ mod tests {
     }
 
     fn coin(seed: u64, value: u64, owner_pk: OwnerPk) -> Coin {
-        Coin { value, rand: Fr::from(seed + 1000), owner_pk }
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&seed.to_le_bytes());
+        Coin { value, seed: bytes, owner_pk }
     }
 
     /// A spend as far as the native oracle goes: no real proof attached.
@@ -1295,14 +1297,12 @@ mod tests {
         let padded = pad_outputs(&real);
         let pv = check_spend(&sk, inputs, outputs, &padded, &anchor, &nonmemberships, parents).unwrap();
         let tx = Transaction {
-            id: id as u64,
-            output_commitments: padded.to_vec(),
             note_encs: vec![],
             tag_keys: cms.iter().map(|cm| derive_tag_key(&sk, *cm)).collect(),
-            anchor: anchor.clone(),
+            anchor_size: anchor.size,
             spend_proof: vec![],
         };
-        let entry = encrypt_tx(&tx, &cms, &sk, &[[9u8; 32]], [id; 32]);
+        let entry = encrypt_tx(&tx, &padded, &cms, &sk, &[[9u8; 32]], [id; 32]);
         let core = SpendCoreWitness::new(sk, inputs, outputs, anchor, &nonmemberships, Fr::from(0u64));
         assert_eq!(core.public_values().as_ref(), Some(&pv), "circuit and oracle must agree on the statement");
         Posted { entry, pv, core }
@@ -1527,14 +1527,19 @@ mod tests {
         let mut w = world();
         let mut alice = w.alice_spends(&w.bob_coin, 1);
         let tx = Transaction {
-            id: 1,
-            output_commitments: vec![w.bob_coin.commitment()],
             note_encs: vec![],
             tag_keys: alice.pv.tag_keys.clone(),
-            anchor: alice.pv.anchor.clone(),
+            anchor_size: alice.pv.anchor.size,
             spend_proof: vec![],
         };
-        alice.entry = encrypt_tx(&tx, &[w.alice_coin.commitment()], &w.alice_sk, &[[9u8; 32]], [1u8; 32]);
+        alice.entry = encrypt_tx(
+            &tx,
+            &[w.bob_coin.commitment()],
+            &[w.alice_coin.commitment()],
+            &w.alice_sk,
+            &[[9u8; 32]],
+            [1u8; 32],
+        );
         assert_eq!(alice.entry.output_commitments.len(), 1);
         let slot = w.history.append(&alice.entry);
         let (witness, root) = w.witness_for(slot, &alice);
