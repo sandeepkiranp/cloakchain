@@ -261,7 +261,7 @@ fn vk_coordinates(vk: &VerifyingKey<MNT4_753>) -> Vec<Fr6> {
 /// The hash an inner proof must carry as its last public input to be wrapped:
 /// the low [`VK_HASH_BITS`] of a Poseidon digest of the VK's coordinates.
 pub fn inner_vk_hash(vk: &VerifyingKey<MNT4_753>) -> Fr4 {
-    let mut sponge = PoseidonSponge::new(&poseidon_params::mnt6_753_fr_poseidon_config());
+    let mut sponge = PoseidonSponge::new(poseidon_params::mnt6_753_fr_poseidon_config());
     sponge.absorb(&vk_coordinates(vk));
     let digest: Fr6 = sponge.squeeze_native_field_elements(1)[0];
     let bits = &digest.into_bigint().to_bits_le()[..VK_HASH_BITS];
@@ -283,7 +283,7 @@ fn inner_vk_hash_bits_var(
         let affine = g.to_affine()?;
         coordinates.extend([affine.x.c0, affine.x.c1, affine.y.c0, affine.y.c1]);
     }
-    let mut sponge = PoseidonSpongeVar::new(cs, &poseidon_params::mnt6_753_fr_poseidon_config());
+    let mut sponge = PoseidonSpongeVar::new(cs, poseidon_params::mnt6_753_fr_poseidon_config());
     sponge.absorb(&coordinates)?;
     let digest = sponge.squeeze_field_elements(1)?.remove(0);
     let mut bits = digest.to_bits_le()?;
@@ -651,7 +651,7 @@ mod tests {
         };
         report("poseidon, 60 elements", |cs| {
             let xs: Vec<Fp6> = (0..60).map(|_| Fp6::new_witness(cs.clone(), || Ok(Fr6::from(1u64))).unwrap()).collect();
-            let mut sponge = PoseidonSpongeVar::new(cs, &poseidon_params::mnt6_753_fr_poseidon_config());
+            let mut sponge = PoseidonSpongeVar::new(cs, poseidon_params::mnt6_753_fr_poseidon_config());
             sponge.absorb(&xs).unwrap();
             sponge.squeeze_field_elements(1).unwrap();
         });

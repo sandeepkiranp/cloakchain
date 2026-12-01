@@ -64,7 +64,7 @@ pub type OwnerPk = ark_mnt6_753::G1Affine;
 pub type OwnerScalar = ark_mnt6_753::Fr;
 
 fn poseidon_sponge() -> PoseidonSponge<Fr> {
-    PoseidonSponge::new(&poseidon_params::mnt4_753_fr_poseidon_config())
+    PoseidonSponge::new(poseidon_params::mnt4_753_fr_poseidon_config())
 }
 
 /// General-purpose Poseidon hash of any number of native `Fr` elements.
