@@ -213,7 +213,7 @@ pub fn spend_public_inputs(
 // ---- gadget helpers (mirror cloakkchain_lib's native functions exactly) --
 
 fn poseidon_hash_var(cs: ConstraintSystemRef<Fr>, inputs: &[Fp]) -> Result<Fp, SynthesisError> {
-    let mut sponge = PoseidonSpongeVar::new(cs, &poseidon_params::mnt4_753_fr_poseidon_config());
+    let mut sponge = PoseidonSpongeVar::new(cs, poseidon_params::mnt4_753_fr_poseidon_config());
     sponge.absorb(&inputs.to_vec())?;
     Ok(sponge.squeeze_field_elements(1)?.remove(0))
 }

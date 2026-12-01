@@ -11,6 +11,7 @@
 use ark_crypto_primitives::sponge::poseidon::PoseidonConfig;
 use ark_ff::PrimeField;
 use ark_std::rand::{rngs::StdRng, SeedableRng};
+use std::sync::OnceLock;
 
 const FULL_ROUNDS: usize = 8;
 const PARTIAL_ROUNDS: usize = 60;
@@ -30,12 +31,17 @@ fn test_only_config<F: PrimeField>(seed: u64) -> PoseidonConfig<F> {
     PoseidonConfig::new(FULL_ROUNDS, PARTIAL_ROUNDS, ALPHA, mds, ark, RATE, CAPACITY)
 }
 
-pub fn mnt4_753_fr_poseidon_config() -> PoseidonConfig<ark_mnt4_753::Fr> {
-    test_only_config(0x434c_4f41_4b4d_5434u64) // "CLOAKM T4"-ish seed
+/// Built once and shared: generating the 213 round constants and MDS entries
+/// costs far more than a hash, and every hash needs them.
+pub fn mnt4_753_fr_poseidon_config() -> &'static PoseidonConfig<ark_mnt4_753::Fr> {
+    static CONFIG: OnceLock<PoseidonConfig<ark_mnt4_753::Fr>> = OnceLock::new();
+    CONFIG.get_or_init(|| test_only_config(0x434c_4f41_4b4d_5434u64)) // "CLOAKM T4"-ish seed
 }
 
-pub fn mnt6_753_fr_poseidon_config() -> PoseidonConfig<ark_mnt6_753::Fr> {
-    test_only_config(0x434c_4f41_4b4d_5436u64) // "CLOAKM T6"-ish seed
+/// See [`mnt4_753_fr_poseidon_config`].
+pub fn mnt6_753_fr_poseidon_config() -> &'static PoseidonConfig<ark_mnt6_753::Fr> {
+    static CONFIG: OnceLock<PoseidonConfig<ark_mnt6_753::Fr>> = OnceLock::new();
+    CONFIG.get_or_init(|| test_only_config(0x434c_4f41_4b4d_5436u64)) // "CLOAKM T6"-ish seed
 }
 
 #[cfg(test)]
@@ -46,11 +52,13 @@ mod tests {
     };
 
     #[test]
-    fn mnt4_config_is_deterministic() {
-        let a = mnt4_753_fr_poseidon_config();
-        let b = mnt4_753_fr_poseidon_config();
-        assert_eq!(a.ark, b.ark);
-        assert_eq!(a.mds, b.mds);
+    fn cached_configs_match_freshly_generated_ones() {
+        let fresh4 = test_only_config::<ark_mnt4_753::Fr>(0x434c_4f41_4b4d_5434u64);
+        assert_eq!(mnt4_753_fr_poseidon_config().ark, fresh4.ark);
+        assert_eq!(mnt4_753_fr_poseidon_config().mds, fresh4.mds);
+        let fresh6 = test_only_config::<ark_mnt6_753::Fr>(0x434c_4f41_4b4d_5436u64);
+        assert_eq!(mnt6_753_fr_poseidon_config().ark, fresh6.ark);
+        assert_eq!(mnt6_753_fr_poseidon_config().mds, fresh6.mds);
     }
 
     #[test]
