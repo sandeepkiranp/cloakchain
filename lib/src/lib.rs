@@ -846,6 +846,49 @@ impl IncrementalTree {
         self.nodes[TREE_DEPTH].insert(cur_idx, cur_hash); // cur_idx == 0: the root
     }
 
+    /// `set_leaf(i, hi)` then `set_leaf(j, hj)`, with the same result, but
+    /// climbing both paths at once. Below the depth where they meet, the two
+    /// paths lie in disjoint subtrees and neither reads a node the other
+    /// writes, so the climbs run on two threads; from the meeting node up the
+    /// path is shared and computed once.
+    fn set_two_leaves(&mut self, i: usize, hi: Fr, j: usize, hj: Fr) {
+        assert_ne!(i, j, "two distinct leaves");
+        let meet = (1..=TREE_DEPTH).find(|&d| (i >> d) == (j >> d)).expect("every leaf is under the root");
+        let nodes = &self.nodes;
+        // The nodes at depths `0..meet` on the path from `idx`.
+        let climb = |mut idx: usize, mut hash: Fr| -> Vec<(usize, Fr)> {
+            let zeros = zero_hashes();
+            let mut path = Vec::with_capacity(meet);
+            for d in 0..meet {
+                path.push((idx, hash));
+                if d + 1 < meet {
+                    let sibling = nodes[d].get(&(idx ^ 1)).copied().unwrap_or(zeros[d]);
+                    hash = if idx % 2 == 0 { merkle_combine(&hash, &sibling) } else { merkle_combine(&sibling, &hash) };
+                    idx >>= 1;
+                }
+            }
+            path
+        };
+        let (path_i, path_j) = std::thread::scope(|s| {
+            let other = s.spawn(|| climb(j, hj));
+            let mine = climb(i, hi);
+            (mine, other.join().expect("path thread"))
+        });
+        for path in [path_i, path_j] {
+            for (d, (idx, hash)) in path.into_iter().enumerate() {
+                self.nodes[d].insert(idx, hash);
+            }
+        }
+        let zeros = zero_hashes();
+        let mut idx = i >> meet;
+        for d in meet..=TREE_DEPTH {
+            let left = self.nodes[d - 1].get(&(2 * idx)).copied().unwrap_or(zeros[d - 1]);
+            let right = self.nodes[d - 1].get(&(2 * idx + 1)).copied().unwrap_or(zeros[d - 1]);
+            self.nodes[d].insert(idx, merkle_combine(&left, &right));
+            idx >>= 1;
+        }
+    }
+
     fn root(&self) -> Fr {
         self.nodes[TREE_DEPTH].get(&0).copied().unwrap_or_else(empty_root)
     }
@@ -1099,8 +1142,7 @@ impl NullifierTree {
             self.leaves.push(new_leaf.clone());
             self.index_of.insert(value, new_index);
 
-            self.tree.set_leaf(low_idx, updated_low.hash());
-            self.tree.set_leaf(new_index, new_leaf.hash());
+            self.tree.set_two_leaves(low_idx, updated_low.hash(), new_index, new_leaf.hash());
         }
         self.chains.entry(value).or_default().push(occurrence.clone());
         self.root()
@@ -1229,6 +1271,82 @@ impl History {
         self.board_roots.push(self.board.root());
         self.nullifier_roots.push(self.occurrences.root());
         slot
+    }
+
+    /// [`append`](Self::append) for many entries, with the same result. A
+    /// wallet catching up after time offline replays every slot it missed;
+    /// this spreads that work over several cores:
+    ///
+    /// - each entry's own hashes (ciphertext commitment, outputs hash) depend
+    ///   on no other slot, so they are computed up front, in parallel;
+    /// - the serial-number trie never reads the history tree, so it runs
+    ///   ahead on its own thread, handing each new trie root to
+    /// - the history tree, whose leaf `t + 1` records both roots after slot
+    ///   `t`, so its leaves are added in order.
+    ///
+    /// Each trie insertion's two path updates also run in parallel, see
+    /// `IncrementalTree::set_two_leaves`.
+    pub fn append_batch(&mut self, entries: &[BoardEntry]) {
+        if entries.is_empty() {
+            return;
+        }
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let chunk = entries.len().div_ceil(threads);
+        let prepared: Vec<(Fr, Fr, Vec<PostedInput>)> = std::thread::scope(|s| {
+            let workers: Vec<_> = entries
+                .chunks(chunk)
+                .map(|part| {
+                    s.spawn(move || {
+                        part.iter()
+                            .map(|e| (entry_ciphertext_commitment(e), e.outputs_hash(), e.posted_inputs()))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers.into_iter().flat_map(|w| w.join().expect("hashing thread")).collect()
+        });
+
+        let History { board, occurrences, openings, leaves, board_roots, nullifier_roots, slots_by_nullifier } = self;
+        let first_slot = openings.len();
+        let mut prev_nullifier_root = occurrences.root();
+        let (roots_out, roots_in) = std::sync::mpsc::channel::<Fr>();
+        std::thread::scope(|s| {
+            let prepared = &prepared;
+            s.spawn(move || {
+                for (_, outputs_hash, inputs) in prepared {
+                    for input in inputs {
+                        occurrences.insert(input.nullifier, &Occurrence { outputs_hash: *outputs_hash, tag: input.tag });
+                    }
+                    if roots_out.send(occurrences.root()).is_err() {
+                        return;
+                    }
+                }
+            });
+            for (k, (ciphertext_commitment, outputs_hash, inputs)) in prepared.iter().enumerate() {
+                let slot = first_slot + k;
+                let opening = LeafOpening {
+                    slot: slot as u64,
+                    ciphertext_commitment: *ciphertext_commitment,
+                    outputs_hash: *outputs_hash,
+                    inputs: inputs.clone(),
+                    prev_board_root: board.root(),
+                    prev_nullifier_root,
+                };
+                let leaf = opening.hash();
+                board.set_leaf(slot, leaf);
+                for input in &opening.inputs {
+                    let slots = slots_by_nullifier.entry(input.nullifier).or_default();
+                    if slots.last() != Some(&slot) {
+                        slots.push(slot);
+                    }
+                }
+                openings.push(opening);
+                leaves.push(leaf);
+                board_roots.push(board.root());
+                prev_nullifier_root = roots_in.recv().expect("the trie thread feeds every slot");
+                nullifier_roots.push(prev_nullifier_root);
+            }
+        });
     }
 
     pub fn from_entries(entries: &[BoardEntry]) -> Self {
@@ -1858,6 +1976,31 @@ mod tests {
     }
 
     // ---- history and the occurrence accumulator -----------------------------
+
+    #[test]
+    fn batched_replay_matches_slot_by_slot_replay() {
+        let mut w = world();
+        let sn = w.alice_nullifier();
+        // Fresh serial numbers, a repeated one, and a real spend among them.
+        let mut entries: Vec<BoardEntry> = (1..40u8).map(|i| junk_copy(Fr::from(1000 + i as u64), i)).collect();
+        entries.push(junk_copy(sn, 50));
+        entries.push(junk_copy(Fr::from(1001u64), 51));
+        entries.push(w.alice_spends(&w.bob_coin, 1, 1).unwrap().entry);
+
+        let mut one_by_one = w.history.clone();
+        for entry in &entries {
+            one_by_one.append(entry);
+        }
+        w.history.append_batch(&entries);
+        assert_eq!(w.history.len(), one_by_one.len());
+        for size in 0..=one_by_one.len() {
+            assert_eq!(w.history.anchor_at(size), one_by_one.anchor_at(size));
+        }
+        for slot in 0..one_by_one.len() {
+            assert_eq!(w.history.opening(slot), one_by_one.opening(slot));
+        }
+        assert_eq!(w.history.occurrences_between(sn, 0, one_by_one.len()), one_by_one.occurrences_between(sn, 0, one_by_one.len()));
+    }
 
     #[test]
     fn history_tracks_roots_per_slot_and_opens_against_old_anchors() {

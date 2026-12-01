@@ -632,18 +632,33 @@ fn run_state_bench(slots: usize) {
         })
         .collect();
 
-    println!("\n--- Replaying {slots} slots ---");
+    // The parallel replay must give exactly the sequential one's state:
+    // compare every root on a prefix before trusting its timing.
+    let check = slots.min(2_000);
+    println!("\n--- Checking the parallel replay against the sequential one on {check} slots ---");
+    let mut sequential = History::new();
+    let t = Instant::now();
+    for entry in &entries[..check] {
+        sequential.append(entry);
+    }
+    let sequential_ms = t.elapsed().as_secs_f64() * 1000.0 / check as f64;
+    let mut parallel = History::new();
+    parallel.append_batch(&entries[..check]);
+    for size in 0..=check {
+        assert_eq!(sequential.anchor_at(size), parallel.anchor_at(size), "roots differ after {size} slots");
+    }
+    println!("  every root matches ({sequential_ms:.3} ms/slot sequential)");
+    drop((sequential, parallel));
+
+    println!("\n--- Replaying {slots} slots in parallel ---");
     let rss_before = self_rss_kb();
     let mut history = History::new();
     let t = Instant::now();
-    for (i, entry) in entries.iter().enumerate() {
-        history.append(entry);
-        if (i + 1) % (slots / 10).max(1) == 0 {
-            println!("  {} slots, {:.1}s", i + 1, t.elapsed().as_secs_f64());
-        }
-    }
+    history.append_batch(&entries);
     let replay_secs = t.elapsed().as_secs_f64();
     let rss_after = self_rss_kb();
+    assert_eq!(history.len(), slots);
+    println!("  {slots} slots, {replay_secs:.1}s");
 
     let scans = slots.min(10_000);
     let enc_sk = [0x42u8; 32];
@@ -674,9 +689,10 @@ fn run_state_bench(slots: usize) {
     let scan_ms = scan_secs * 1000.0 / scans as f64;
     let rss_per_slot = (rss_after.saturating_sub(rss_before) * 1024) as f64 / slots as f64;
     println!("\n========================================================================");
-    println!("  State benchmark ({slots} fresh slots, single-threaded)");
+    println!("  State benchmark ({slots} fresh slots)");
     println!("========================================================================");
-    println!("  Replay (History::append)        {per_slot_ms:>9.3} ms/slot");
+    println!("  Replay, sequential (append)     {sequential_ms:>9.3} ms/slot  (first {check} slots)");
+    println!("  Replay, parallel (append_batch) {per_slot_ms:>9.3} ms/slot  ({} cores)", std::thread::available_parallelism().map_or(0, |n| n.get()));
     println!("  Decoding attempt (scan_entry)   {scan_ms:>9.3} ms/candidate");
     println!("  Poseidon hash (2 -> 1)          {:>9.3} ms", hash_secs * 1000.0 / hashes as f64);
     println!("  Prototype memory (all nodes)    {:>9.0} B/slot  (RSS {} -> {})", rss_per_slot, fmt_mem_kb(rss_before), fmt_mem_kb(rss_after));
