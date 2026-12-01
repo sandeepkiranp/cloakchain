@@ -81,6 +81,14 @@ struct Args {
     /// doc comment. Not part of the normal demo.
     #[arg(long)]
     grid_cell: bool,
+    /// Ad hoc: measure what a wallet stores and spends per history slot, and
+    /// the size of the proving keys it reloads each session — for the
+    /// paper's session-storage estimate. See `run_state_bench`.
+    #[arg(long)]
+    state_bench: bool,
+    /// How many history slots `--state-bench` replays.
+    #[arg(long, default_value_t = 20_000)]
+    slots: usize,
     /// How many copies of Alice's serial number the `--prove` attacker gets
     /// ordered ahead of her carrier. Bob folds them, `FOLD_BATCH` per fold
     /// proof (plus its wrap).
@@ -553,6 +561,133 @@ fn ark_serialize_len<T: ark_serialize::CanonicalSerialize>(v: &T) -> usize {
     v.compressed_size()
 }
 
+// ---- State benchmark -------------------------------------------------------
+
+/// This process's resident memory, from `/proc/self/status`.
+fn self_rss_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("VmRSS:"))
+                .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+/// For the paper's session-storage estimate:
+///
+/// 1. the proving keys a wallet reloads from PD storage every session;
+/// 2. the time to replay one history slot (`History::append`: the history
+///    leaf, the serial-number trie, the per-slot roots), i.e. the catch-up
+///    cost per slot missed while offline;
+/// 3. one decoding attempt per candidate (`scan_entry`: one X25519 DH);
+/// 4. the state a wallet must persist per slot.
+///
+/// Every slot is a fresh candidate: a new serial number, one output
+/// commitment, a tag and a 248-byte block, so each insertion takes the trie's
+/// more expensive path (a new leaf plus its predecessor).
+fn run_state_bench(slots: usize) {
+    use ark_std::rand::RngCore;
+    use ark_std::UniformRand;
+
+    println!("=== State benchmark: {slots} history slots ===\n");
+
+    // 1. Proving keys, as setup leaves them on disk (uncompressed), and compressed.
+    let mut setup_stats: Vec<SetupStats> = Vec::new();
+    let _keys = Keys::setup(&mut setup_stats);
+    println!("\n--- Proving keys ({}) ---", snark::NAME);
+    let (mut total_uncompressed, mut total_compressed) = (0u64, 0usize);
+    for kind in ["genesis", "wrap", "fold", "spend"] {
+        let path = pk_path(kind);
+        let uncompressed = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let compressed = if kind == "wrap" {
+            read_bin::<ProvingKey<MNT6_753>>(&path).compressed_size()
+        } else {
+            read_bin::<ProvingKey<MNT4_753>>(&path).compressed_size()
+        };
+        println!("  {kind:<8} {:>10} uncompressed  {:>10} compressed", fmt_bytes(uncompressed as usize), fmt_bytes(compressed));
+        total_uncompressed += uncompressed;
+        total_compressed += compressed;
+    }
+    println!("  {:<8} {:>10} uncompressed  {:>10} compressed", "total", fmt_bytes(total_uncompressed as usize), fmt_bytes(total_compressed));
+
+    // 2-3. Replay and decoding, over pre-generated slots.
+    let mut rng = StdRng::seed_from_u64(0x5747);
+    let entries: Vec<BoardEntry> = (0..slots)
+        .map(|_| {
+            let mut ciphertext = vec![0u8; 248];
+            rng.fill_bytes(&mut ciphertext);
+            let (mut ek_pk, mut key_enc) = ([0u8; 32], [0u8; 32]);
+            rng.fill_bytes(&mut ek_pk);
+            rng.fill_bytes(&mut key_enc);
+            BoardEntry {
+                ciphertext,
+                ek_pk,
+                key_encs: vec![key_enc],
+                nullifiers: vec![Fr::rand(&mut rng)],
+                output_commitments: vec![Fr::rand(&mut rng)],
+                tags: vec![Fr::rand(&mut rng)],
+            }
+        })
+        .collect();
+
+    println!("\n--- Replaying {slots} slots ---");
+    let rss_before = self_rss_kb();
+    let mut history = History::new();
+    let t = Instant::now();
+    for (i, entry) in entries.iter().enumerate() {
+        history.append(entry);
+        if (i + 1) % (slots / 10).max(1) == 0 {
+            println!("  {} slots, {:.1}s", i + 1, t.elapsed().as_secs_f64());
+        }
+    }
+    let replay_secs = t.elapsed().as_secs_f64();
+    let rss_after = self_rss_kb();
+
+    let scans = slots.min(10_000);
+    let enc_sk = [0x42u8; 32];
+    let t = Instant::now();
+    for entry in &entries[..scans] {
+        assert!(scan_entry(&enc_sk, entry).is_none(), "random slots must not decode");
+    }
+    let scan_secs = t.elapsed().as_secs_f64();
+
+    let hashes = 10_000;
+    let (a, b) = (Fr::rand(&mut rng), Fr::rand(&mut rng));
+    let t = Instant::now();
+    let mut h = a;
+    for _ in 0..hashes {
+        h = cloakkchain_lib::poseidon_hash(&[h, b]);
+    }
+    let hash_secs = t.elapsed().as_secs_f64();
+    std::hint::black_box(h);
+
+    // 4. What must persist per slot: the history leaf's hash, the two roots
+    // after the slot, and the serial number's trie leaf (value and bucket
+    // digest). Internal nodes and the trie's ordering can be rebuilt on load;
+    // the leaves' contents can be re-read from the public chain.
+    let fr = Fr::from(0u64).compressed_size();
+    let persisted_per_slot = 5 * fr;
+
+    let per_slot_ms = replay_secs * 1000.0 / slots as f64;
+    let scan_ms = scan_secs * 1000.0 / scans as f64;
+    let rss_per_slot = (rss_after.saturating_sub(rss_before) * 1024) as f64 / slots as f64;
+    println!("\n========================================================================");
+    println!("  State benchmark ({slots} fresh slots, single-threaded)");
+    println!("========================================================================");
+    println!("  Replay (History::append)        {per_slot_ms:>9.3} ms/slot");
+    println!("  Decoding attempt (scan_entry)   {scan_ms:>9.3} ms/candidate");
+    println!("  Poseidon hash (2 -> 1)          {:>9.3} ms", hash_secs * 1000.0 / hashes as f64);
+    println!("  Prototype memory (all nodes)    {:>9.0} B/slot  (RSS {} -> {})", rss_per_slot, fmt_mem_kb(rss_before), fmt_mem_kb(rss_after));
+    println!("  Persisted state (5 x {fr} B)     {persisted_per_slot:>9} B/slot");
+    println!("  Proving keys                    {:>9} compressed, {} uncompressed", fmt_bytes(total_compressed), fmt_bytes(total_uncompressed as usize));
+    println!("------------------------------------------------------------------------");
+    println!("  Per 100,000 slots: replay {:.1} s + decoding {:.1} s; persisted {}",
+        per_slot_ms * 100.0, scan_ms * 100.0, fmt_bytes(persisted_per_slot * 100_000));
+    println!("========================================================================");
+}
+
 // ---- main ---------------------------------------------------------------
 
 fn main() {
@@ -567,6 +702,11 @@ fn main() {
 
     if args.grid_cell {
         run_prove_grid_cell();
+        return;
+    }
+
+    if args.state_bench {
+        run_state_bench(args.slots);
         return;
     }
 
