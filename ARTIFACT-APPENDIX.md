@@ -68,7 +68,7 @@ Estimated for an 8-core, 16 GB machine like the paper's.
 |---|---|---|---|
 | Clone and `docker build` | 5 min | 45–60 min (Monero fork about 35 min at 4 jobs) | about 12 GB image |
 | `artifact/run.sh quick` | 5 min | about 15 min | under 3 GB |
-| `artifact/run.sh full` | 5 min | about 3 hours | under 6 GB |
+| `artifact/run.sh full` | 5 min | about 70 min | under 6 GB |
 
 Each experiment's time is listed under Experiments.
 
@@ -180,19 +180,19 @@ Single stages can be run as `artifact/run.sh <stage> ... report`; for the report
 logs, pass the same directory with `-e RESULTS=/artifact/results/<dir>`.
 
 #### Experiment 1: Unit tests and constraint check (stage `test`)
-- Time: about 5 compute-minutes
+- Time: about 1 compute-minute
 - Supports: Main Result 6
 - Expected: all transport and ring-signature unit tests pass; the hidden-wallet library tests
   pass; the genesis circuit's constraints are satisfied.
 
 #### Experiment 2: Per-candidate cost (stage `bench`)
-- Time: about 1 compute-minute
+- Time: under 1 compute-minute
 - Supports: Main Results 4 and 5
 - Expected: the candidate check costs about 0.19 ms with 0 false accepts, and the sender's extra
   work per 918-byte payload is under 1 ms.
 
 #### Experiment 3: Public transport (stage `transport`)
-- Time: about 15 compute-minutes (two runs)
+- Time: about 2 compute-minutes (two runs)
 - Supports: Main Results 3, 4 and 6
 - Starts a private chain and sends pseudo-random 918-byte and 1371-byte payloads through the
   public wallet, once with 2-input carriers (`transfer`) and once with 1-input carriers
@@ -201,7 +201,7 @@ logs, pass the same directory with `-e RESULTS=/artifact/results/<dir>`.
   transactions take the same time (Fig. 5 public bars).
 
 #### Experiment 4: End-to-end flow (stages `e2e`, and `e2e1` in the full run)
-- Time: about 15 compute-minutes per run
+- Time: about 8 compute-minutes per run
 - Supports: Main Results 3, 4 and 6
 - Genesis mints a coin to Alice, Alice pays Bob, and Bob pays Carol, all as 1-input/1-output
   hidden transactions. Every proof is real, and every entry travels through the public wallet,
@@ -210,20 +210,21 @@ logs, pass the same directory with `-e RESULTS=/artifact/results/<dir>`.
   and 6 with 1-input carriers (`e2e1`), and Table 1's 1-in/1-out numbers in the proof table.
 
 #### Experiment 5: Spend proofs (stage `grid1` in the quick run, `grid` in the full run)
-- Time: about 10 compute-minutes per shape (the full run does four)
+- Time: about 4 compute-minutes per 1-input shape and 7 per 2-input shape (the full run does
+  all four, about 22 minutes)
 - Supports: Main Results 1 and 4
 - Proves a spend for each shape with Groth16, in a subprocess that reports its own peak memory.
 - Expected: Table 1, row by row.
 
 #### Experiment 6: Fold proofs (stage `copies`, full run only)
-- Time: about 35 compute-minutes
+- Time: about 23 compute-minutes
 - Supports: Main Result 2
 - Runs the whole proof chain with 1, 50 and 100 copies of Alice's serial number ordered before
   her transaction; Bob folds them before spending.
 - Expected: 1, 1 and 2 fold proofs; total fold-and-wrap time 87.8, 87.9 and 175.8 s.
 
 #### Experiment 7: Wallet state (stage `state`, full run only)
-- Time: about 5 compute-minutes
+- Time: about 6 compute-minutes
 - Supports: Main Result 5
 - Replays 20,000 fresh history slots in parallel (checked against a sequential replay) and
   measures the persisted state per slot and the size of the proving keys.
