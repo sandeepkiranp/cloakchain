@@ -9,7 +9,7 @@
 # Knobs (environment):
 #   WORK            working directory, wiped at start      (default ~/cloak-e2e)
 #   CARRIER_AMOUNT  atomic units per carrier transfer      (default 1 XMR -> 1-input carriers;
-#                   ~20 XMR forces 2-input carriers, coinbase outputs are ~17.6 XMR)
+#                   ~50 XMR forces 2-input carriers: regtest coinbase outputs are ~35 XMR)
 #   CONF            confirmations before the root          (default 10)
 #   FEATURES        hidden-wallet cargo features           (default single-output,groth16)
 #   DAEMON_PORT     monerod RPC port                       (default 18181)
