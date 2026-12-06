@@ -38,6 +38,10 @@ pub struct Config {
     pub regtest: bool,
     /// atomic units sent (to itself) by each carrier transfer
     pub carrier_amount: u64,
+    /// how carriers are made: `transfer` (the wallet picks inputs; it prefers
+    /// two) or `sweep-single` (one chosen output swept to itself: 1 input,
+    /// 2 outputs)
+    pub carrier_mode: String,
     /// must match the wallets' --cloak-confirmations
     pub confirmations: u64,
     /// ordinary transfers per sender before any job, for the vanilla baseline
@@ -113,6 +117,7 @@ struct PublicWallet {
     rpc: String,
     cloak: PathBuf,
     address: String,
+    swept: std::cell::RefCell<std::collections::HashSet<String>>,
 }
 
 impl PublicWallet {
@@ -134,7 +139,7 @@ impl PublicWallet {
         let address = json_field(&r, "address").unwrap_or_else(|| panic!("get_address {party}: {r}"));
         let cloak = cfg.work.join(party).join("cloak");
         fs::create_dir_all(cloak.join("outbox")).unwrap();
-        Self { party: party.into(), rpc, cloak, address }
+        Self { party: party.into(), rpc, cloak, address, swept: Default::default() }
     }
 
     fn refresh(&self) {
@@ -158,6 +163,40 @@ impl PublicWallet {
         }
         let hash = json_field(&r, "tx_hash").ok_or_else(|| format!("no tx_hash in {r}"))?;
         Ok((hash, secs))
+    }
+
+    /// Sweeps one unlocked output it has not swept before to itself: a
+    /// 1-input, 2-output transaction.
+    fn sweep_single(&self) -> Result<(String, f64), String> {
+        let r = json_rpc(&self.rpc, "incoming_transfers", r#"{"transfer_type":"available","account_index":0}"#);
+        if let Some(e) = json_error(&r) {
+            return Err(e);
+        }
+        let key_image = r
+            .split("\"amount\"")
+            .skip(1)
+            .filter(|t| json_field(t, "unlocked").map_or(true, |u| u == "true"))
+            .filter_map(|t| json_field(t, "key_image"))
+            .find(|ki| !ki.is_empty() && !self.swept.borrow().contains(ki))
+            .ok_or_else(|| "no unlocked output left to sweep".to_string())?;
+        let params = format!(r#"{{"address":"{}","key_image":"{key_image}","priority":0,"get_tx_key":false}}"#, self.address);
+        let t = Instant::now();
+        let r = json_rpc(&self.rpc, "sweep_single", &params);
+        let secs = t.elapsed().as_secs_f64();
+        if let Some(e) = json_error(&r) {
+            return Err(e);
+        }
+        self.swept.borrow_mut().insert(key_image);
+        let hash = json_field(&r, "tx_hash").ok_or_else(|| format!("no tx_hash in {r}"))?;
+        Ok((hash, secs))
+    }
+
+    /// One ordinary public transaction, made the configured way.
+    fn send(&self, cfg: &Config) -> Result<(String, f64), String> {
+        match cfg.carrier_mode.as_str() {
+            "sweep-single" => self.sweep_single(),
+            _ => self.transfer(cfg.carrier_amount),
+        }
     }
 
     fn job_phase(&self) -> Option<u32> {
@@ -230,7 +269,7 @@ fn post(cfg: &Config, seq: usize, label: &str, wallet: &PublicWallet, recipient_
             wallet.refresh();
             root_wait_done = true;
         }
-        match wallet.transfer(cfg.carrier_amount) {
+        match wallet.send(cfg) {
             Ok((hash, secs)) => {
                 println!("  [{}] transfer {hash} built and sent in {secs:.2}s", wallet.party);
                 sent.push((hash, secs));
@@ -366,7 +405,7 @@ pub fn run_e2e(cfg: Config) {
     let mut vanilla_secs = Vec::new();
     for w in senders {
         for _ in 0..cfg.baseline {
-            match w.transfer(cfg.carrier_amount) {
+            match w.send(&cfg) {
                 Ok((_, secs)) => vanilla_secs.push(secs),
                 Err(e) => println!("  [{}] baseline transfer failed: {e}", w.party),
             }
@@ -380,6 +419,7 @@ pub fn run_e2e(cfg: Config) {
     let mut stats: Vec<ProveStats> = Vec::new();
     let mut history = History::new();
     let mut posts: Vec<Posted> = Vec::new();
+    assert!(matches!(cfg.carrier_mode.as_str(), "transfer" | "sweep-single"), "--carrier-mode is transfer or sweep-single");
 
     // ---- genesis mints 100 to Alice ----
     println!("\n--- Genesis mints 100 units to Alice ---");
@@ -443,16 +483,17 @@ pub fn run_e2e(cfg: Config) {
     print_setup_table(&setup_stats);
     print_prove_table(&stats);
 
-    println!("\nPublic transport ({} chain, carrier transfers of {} atomic units)", if cfg.regtest { "regtest" } else { "live" }, cfg.carrier_amount);
+    let mode = if cfg.carrier_mode == "sweep-single" { "sweep_single carriers (1 input, 2 outputs)".to_string() } else { format!("transfer carriers of {} atomic units", cfg.carrier_amount) };
+    println!("\nPublic transport ({} chain, {mode})", if cfg.regtest { "regtest" } else { "live" });
     println!(
-        "{:<16} {:>7} {:>6} {:>9} {:>11} {:>10} {:>11} {:>12}",
-        "Hidden tx", "Bytes", "Nodes", "Carriers", "Carrier tx", "Post", "Recover", "Scan/cand."
+        "{:<16} {:>7} {:>6} {:>9} {:>11} {:>10} {:>11} {:>16}",
+        "Hidden tx", "Bytes", "Nodes", "Carriers", "Carrier tx", "Post", "Recover", "Scan (RPC walk)"
     );
     let mut all_carrier = Vec::new();
     for p in &posts {
         all_carrier.extend_from_slice(&p.carrier_secs);
         println!(
-            "{:<16} {:>7} {:>6} {:>9} {:>10.2}s {:>9.0}s {:>10.0}s {:>10.3}ms",
+            "{:<16} {:>7} {:>6} {:>9} {:>10.2}s {:>9.0}s {:>10.0}s {:>7.1}s/{:<6}",
             p.label,
             p.entry_bytes,
             p.entry_bytes.div_ceil(208),
@@ -460,7 +501,8 @@ pub fn run_e2e(cfg: Config) {
             mean(&p.carrier_secs),
             p.post_secs,
             p.recover_secs,
-            1000.0 * p.scan_secs / p.scan_candidates.max(1) as f64
+            p.scan_secs,
+            format!("{}c", p.scan_candidates)
         );
         if !p.plain_secs.is_empty() {
             println!("{:<16} {} transfer(s) without data while the root waited", "", p.plain_secs.len());
@@ -474,6 +516,7 @@ pub fn run_e2e(cfg: Config) {
         all_carrier.len()
     );
     println!("Carrier inputs per transaction are listed in <work>/<recipient>/scan/candidates.txt.");
+    println!("Per-candidate check cost in isolation: cloakchain-scan bench.");
     Keys::remove_proving_keys();
 }
 

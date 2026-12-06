@@ -113,6 +113,10 @@ struct Args {
     /// `--e2e`: atomic units each carrier transfer sends (to its own wallet).
     #[arg(long, default_value_t = 1_000_000_000_000)]
     carrier_amount: u64,
+    /// `--e2e`: how carriers are made: `transfer` (wallet picks inputs, it
+    /// prefers two) or `sweep-single` (1 input, 2 outputs).
+    #[arg(long, default_value = "transfer")]
+    carrier_mode: String,
     /// `--e2e`: the wallets' `--cloak-confirmations`.
     #[arg(long, default_value_t = 10)]
     confirmations: u64,
@@ -778,6 +782,7 @@ fn main() {
             wallets,
             regtest: args.regtest,
             carrier_amount: args.carrier_amount,
+            carrier_mode: args.carrier_mode,
             confirmations: args.confirmations,
             baseline: args.baseline,
             timeout: std::time::Duration::from_secs(args.e2e_timeout),

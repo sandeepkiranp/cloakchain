@@ -10,6 +10,8 @@
 #   WORK            working directory, wiped at start      (default ~/cloak-e2e)
 #   CARRIER_AMOUNT  atomic units per carrier transfer      (default 1 XMR -> 1-input carriers;
 #                   ~50 XMR forces 2-input carriers: regtest coinbase outputs are ~35 XMR)
+#   CARRIER_MODE    transfer (wallet picks inputs, prefers 2) or
+#                   sweep-single (1-input, 2-output carriers)   (default transfer)
 #   CONF            confirmations before the root          (default 10)
 #   FEATURES        hidden-wallet cargo features           (default single-output,groth16)
 #   DAEMON_PORT     monerod RPC port                       (default 18181)
@@ -20,6 +22,7 @@ MONERO_BIN=${MONERO_BIN:-$HOME/projects/monero/build/release/bin}
 WORK=${WORK:-$HOME/cloak-e2e}
 CARRIER_AMOUNT=${CARRIER_AMOUNT:-1000000000000}
 CONF=${CONF:-10}
+CARRIER_MODE=${CARRIER_MODE:-transfer}
 FEATURES=${FEATURES:-single-output,groth16}
 DAEMON_PORT=${DAEMON_PORT:-18181}
 
@@ -68,4 +71,4 @@ cd "$REPO"
 RUST_LOG=info cargo run --release -p cloakkchain-script --features "$FEATURES" -- \
   --e2e --regtest --e2e-work "$WORK" --scan-bin "$MONERO_BIN/cloakchain-scan" \
   --daemon "127.0.0.1:$DAEMON_PORT" "${WALLET_ARGS[@]}" \
-  --confirmations "$CONF" --carrier-amount "$CARRIER_AMOUNT" 2>&1 | tee "$WORK/e2e.log"
+  --confirmations "$CONF" --carrier-amount "$CARRIER_AMOUNT" --carrier-mode "$CARRIER_MODE" 2>&1 | tee "$WORK/e2e.log"
