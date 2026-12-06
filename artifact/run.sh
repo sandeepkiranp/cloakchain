@@ -33,6 +33,8 @@ MONERO_BUILD=$(cd "$MONERO_BIN/.." && pwd)
 RESULTS=${RESULTS:-$REPO/results/$(date +%Y%m%d-%H%M)}
 mkdir -p "$RESULTS"
 export MONERO_BIN
+# In Docker the logs are written as root; hand them to the owner of the mounted results directory.
+[ "$(id -u)" = 0 ] && trap 'chown -R --reference="$(dirname "$RESULTS")" "$RESULTS" 2>/dev/null || true' EXIT
 
 case "${1:-quick}" in
   quick) STAGES="test bench transport e2e grid1 report" ;;
