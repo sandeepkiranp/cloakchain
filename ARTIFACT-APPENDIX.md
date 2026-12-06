@@ -67,8 +67,8 @@ Estimated for an 8-core, 16 GB machine like the paper's.
 | Step | Human time | Compute time | Disk |
 |---|---|---|---|
 | Clone and `docker build` | 5 min | 45–60 min (Monero fork about 35 min at 4 jobs) | about 12 GB image |
-| `artifact/run.sh quick` | 5 min | about 45 min | under 2 GB |
-| `artifact/run.sh full` | 5 min | about 3 hours | under 3 GB |
+| `artifact/run.sh quick` | 5 min | about 15 min | under 3 GB |
+| `artifact/run.sh full` | 5 min | about 3 hours | under 6 GB |
 
 Each experiment's time is listed under Experiments.
 
