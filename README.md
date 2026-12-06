@@ -26,7 +26,7 @@ It has two parts:
 ## Quick start
 
 ```sh
-git clone --recursive <this repository>
+git clone --recursive -b gm17-port https://github.com/sandeepkiranp/cloakchain.git
 cd cloakchain
 docker build -f artifact/Dockerfile -t cloakchain-artifact .
 docker run --rm -it -v "$PWD/results:/artifact/results" cloakchain-artifact artifact/run.sh quick

@@ -81,13 +81,13 @@ the public wallet is the git submodule `monero/`, a Monero fork in the same GitH
 Both repositories are public. The hidden wallet is under the MIT license (`LICENSE-MIT`); the
 Monero fork keeps Monero's BSD 3-clause license.
 
-- Hidden wallet and harness: <REPOSITORY-URL>/tree/gm17-port
-- Public wallet (submodule): <MONERO-FORK-URL>/tree/cloakchain-datahide
+- Hidden wallet and harness: https://github.com/sandeepkiranp/cloakchain/tree/gm17-port
+- Public wallet (submodule): https://github.com/sandeepkiranp/monero/tree/cloakchain-datahide
 
 ### Set Up the Environment
 
 ```bash
-git clone --recursive -b gm17-port <REPOSITORY-URL> cloakchain
+git clone --recursive -b gm17-port https://github.com/sandeepkiranp/cloakchain cloakchain
 cd cloakchain
 git submodule update --init --recursive     # the Monero fork and its own submodules
 docker build -f artifact/Dockerfile -t cloakchain-artifact .
