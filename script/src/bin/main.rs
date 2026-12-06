@@ -121,7 +121,7 @@ struct Args {
     #[arg(long, default_value_t = 10)]
     confirmations: u64,
     /// `--e2e`: ordinary transfers per sender before any job (vanilla baseline).
-    #[arg(long, default_value_t = 5)]
+    #[arg(long, default_value_t = 10)]
     baseline: usize,
     /// `--e2e`: give up on a post or a recovery after this many seconds.
     #[arg(long, default_value_t = 7200)]

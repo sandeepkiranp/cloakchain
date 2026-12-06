@@ -360,6 +360,30 @@ fn recover(cfg: &Config, party: &str, miner: &str, posted: &mut Posted) -> Board
     }
 }
 
+fn stddev(v: &[f64]) -> f64 {
+    if v.len() < 2 {
+        return f64::NAN;
+    }
+    let m = mean(v);
+    (v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (v.len() - 1) as f64).sqrt()
+}
+
+/// `n` ordinary transactions per sender with nothing queued, each confirmed
+/// before the next, timed like the carriers.
+fn vanilla_baseline(cfg: &Config, senders: &[&PublicWallet], n: usize, out: &mut Vec<f64>) {
+    for w in senders {
+        assert!(w.job_phase().is_none(), "{}: a job is still active; the baseline would carry data", w.party);
+        for _ in 0..n {
+            match w.send(cfg) {
+                Ok((_, secs)) => out.push(secs),
+                Err(e) => println!("  [{}] baseline transfer failed: {e}", w.party),
+            }
+            advance(cfg, &w.address, 1);
+            w.refresh();
+        }
+    }
+}
+
 fn mean(v: &[f64]) -> f64 {
     if v.is_empty() {
         f64::NAN
@@ -401,18 +425,16 @@ pub fn run_e2e(cfg: Config) {
         println!("{}: unlocked balance {} atomic units", w.party, w.unlocked_balance());
     }
 
-    // Vanilla baseline: the same wallets with nothing queued embed nothing.
+    // Vanilla baseline: the same wallets with nothing queued embed nothing. Each
+    // wallet's first transfer warms it up and is discarded; half the samples are
+    // taken here and half after the chain, so they bracket the carriers in time.
     let mut vanilla_secs = Vec::new();
     for w in senders {
-        for _ in 0..cfg.baseline {
-            match w.send(&cfg) {
-                Ok((_, secs)) => vanilla_secs.push(secs),
-                Err(e) => println!("  [{}] baseline transfer failed: {e}", w.party),
-            }
-            advance(&cfg, &w.address, 1);
-            w.refresh();
-        }
+        let _ = w.send(&cfg);
+        advance(&cfg, &w.address, 1);
+        w.refresh();
     }
+    vanilla_baseline(&cfg, &senders, cfg.baseline.div_ceil(2), &mut vanilla_secs);
 
     let mut setup_stats: Vec<SetupStats> = Vec::new();
     let keys = Keys::setup(&mut setup_stats);
@@ -479,6 +501,7 @@ pub fn run_e2e(cfg: Config) {
     let bob_slot = history.append(&bob_spend.entry);
     receive(&carol, &carol_coin, &bob_spend, bob_slot, &history);
     println!("  End of chain: every entry went through the public wallets and the chain.");
+    vanilla_baseline(&cfg, &senders, cfg.baseline / 2, &mut vanilla_secs);
 
     print_setup_table(&setup_stats);
     print_prove_table(&stats);
@@ -509,10 +532,12 @@ pub fn run_e2e(cfg: Config) {
         }
     }
     println!(
-        "Public transaction generation: vanilla {:.2}s (n={}), carrying hidden data {:.2}s (n={})",
+        "Public transaction generation: vanilla {:.3}s ± {:.3} (n={}), carrying hidden data {:.3}s ± {:.3} (n={})",
         mean(&vanilla_secs),
+        stddev(&vanilla_secs),
         vanilla_secs.len(),
         mean(&all_carrier),
+        stddev(&all_carrier),
         all_carrier.len()
     );
     println!("Carrier inputs per transaction are listed in <work>/<recipient>/scan/candidates.txt.");
