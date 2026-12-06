@@ -15,6 +15,8 @@
 #   CONF            confirmations before the root          (default 10)
 #   FEATURES        hidden-wallet cargo features           (default single-output,groth16)
 #   DAEMON_PORT     monerod RPC port                       (default 18181)
+#   E2E_ARGS        extra driver arguments, e.g. "--transport-only" for the
+#                   transport alone (no proving, any FEATURES)
 set -euo pipefail
 
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
@@ -68,7 +70,7 @@ for p in genesis alice bob; do
 done
 
 cd "$REPO"
-RUST_LOG=info cargo run --release -p cloakkchain-script --features "$FEATURES" -- \
+RUST_LOG=info cargo run --release --locked -p cloakkchain-script --features "$FEATURES" -- \
   --e2e --regtest --e2e-work "$WORK" --scan-bin "$MONERO_BIN/cloakchain-scan" \
   --daemon "127.0.0.1:$DAEMON_PORT" "${WALLET_ARGS[@]}" \
-  --confirmations "$CONF" --carrier-amount "$CARRIER_AMOUNT" --carrier-mode "$CARRIER_MODE" 2>&1 | tee "$WORK/e2e.log"
+  --confirmations "$CONF" --carrier-amount "$CARRIER_AMOUNT" --carrier-mode "$CARRIER_MODE" ${E2E_ARGS:-} 2>&1 | tee "$WORK/e2e.log"

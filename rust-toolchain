@@ -1,3 +1,2 @@
 [toolchain]
-channel = "stable"
-components = ["llvm-tools", "rustc-dev"]
+channel = "1.96.0"

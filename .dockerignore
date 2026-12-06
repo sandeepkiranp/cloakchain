@@ -1,0 +1,7 @@
+**/target
+monero/build
+results
+e2e-work
+circuits
+.claude
+*.log

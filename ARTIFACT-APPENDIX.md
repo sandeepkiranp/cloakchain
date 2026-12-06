@@ -1,0 +1,271 @@
+# Artifact Appendix
+
+Paper title: **Plausibly Deniable Payments over Public Blockchains under Coercion**
+
+Requested Badge(s):
+  - [x] **Available**
+  - [x] **Functional**
+  - [x] **Reproduced**
+
+## Description
+
+Paper: *Plausibly Deniable Payments over Public Blockchains under Coercion*.
+Proceedings on Privacy Enhancing Technologies (PoPETs), 2027.
+
+The artifact is the complete implementation evaluated in the paper:
+
+- **Hidden wallet** (this repository): hidden transfers proven with recursive zk-SNARKs (Groth16
+  or GM17) over the MNT4-753/MNT6-753 curve cycle, with Poseidon commitments and Merkle
+  accumulators (paper §5, §7.1, Appendices F–H).
+- **Public wallet** (submodule [`monero/`](monero), a fork of Monero): the covert transport
+  DataHide/DataRecover, which embeds a hidden transaction in the free responses of ordinary CLSAG
+  ring signatures, and the receiver `cloakchain-scan` (paper §7.2, Appendix B).
+- **Evaluation harness** (`artifact/`, `script/`): one script that runs every experiment of the
+  paper's §9 on a private Monero chain, and a report that compares each result with the paper.
+
+### Security/Privacy Issues and Ethical Concerns
+
+None for the evaluator's machine. The experiments run inside a Docker container and start a
+**private, offline** Monero chain (`monerod --regtest --offline`) with wallets bound to
+`127.0.0.1` (ports 18180–18500 inside the container). They use no real funds, contact no Monero
+network, and disable no security mechanism. Mining on the private chain uses fixed difficulty 1
+and costs negligible CPU. There are no human subjects.
+
+## Basic Requirements
+
+### Hardware Requirements
+
+1. **Minimal hardware:** an x86-64 machine. The quick run needs 8 GB of RAM (build with
+   `--build-arg JOBS=2`). The full run needs **16 GB of RAM**: a 2-input spend proof peaks at
+   5.3 GB. No special hardware is needed.
+2. **Hardware used for the paper:** an AWS `c7a.2xlarge` instance: AMD EPYC 9R14, 8 vCPUs
+   (1 thread per core), 16 GiB RAM, Ubuntu 22.04. The paper's times and memory figures come from
+   this machine, and the 5% reproduction tolerance applies on it. The instance can be rented on
+   demand.
+3. **Reduced-scale option:** `artifact/run.sh quick` covers every claim with one proof shape and
+   one end-to-end run (see Experiments).
+
+### Software Requirements
+
+1. **OS:** any Linux host that runs Docker. The container is Ubuntu 22.04, pinned by digest in
+   `artifact/Dockerfile`.
+2. **OS packages:** installed by the Dockerfile from the Ubuntu 22.04 archive: GCC 11, CMake 3.22,
+   Boost 1.74, OpenSSL 3, libsodium, ZeroMQ, libunbound, Python 3.10.
+3. **Container runtime:** Docker Engine (tested with recent versions; 20.10 or later).
+4. **Compilers:** Rust 1.96.0 (pinned in `rust-toolchain` and the Dockerfile); GCC 11 for the
+   Monero fork.
+5. **Dependencies:** Rust crates pinned in `Cargo.lock` (built with `--locked`); the Monero fork
+   and its own submodules pinned as git submodule commits.
+6. **ML models:** none.
+7. **Datasets:** none. All inputs are generated: coins and keys by the driver, payloads
+   deterministically, and the public chain by the private regtest daemon.
+
+### Estimated Time and Storage Consumption
+
+Estimated for an 8-core, 16 GB machine like the paper's.
+
+| Step | Human time | Compute time | Disk |
+|---|---|---|---|
+| Clone and `docker build` | 5 min | 45–60 min (Monero fork about 35 min at 4 jobs) | about 12 GB image |
+| `artifact/run.sh quick` | 5 min | about 45 min | under 2 GB |
+| `artifact/run.sh full` | 5 min | about 3 hours | under 3 GB |
+
+Each experiment's time is listed under Experiments.
+
+## Environment
+
+### Accessibility
+
+All components are reachable from this repository: the hidden wallet and harness are here, and
+the public wallet is the git submodule `monero/`, a Monero fork in the same GitHub account.
+Both repositories are public. The hidden wallet is under the MIT license (`LICENSE-MIT`); the
+Monero fork keeps Monero's BSD 3-clause license.
+
+- Hidden wallet and harness: <REPOSITORY-URL>/tree/gm17-port
+- Public wallet (submodule): <MONERO-FORK-URL>/tree/cloakchain-datahide
+
+### Set Up the Environment
+
+```bash
+git clone --recursive -b gm17-port <REPOSITORY-URL> cloakchain
+cd cloakchain
+git submodule update --init --recursive     # the Monero fork and its own submodules
+docker build -f artifact/Dockerfile -t cloakchain-artifact .
+```
+
+On a machine with 8 GB of RAM, add `--build-arg JOBS=2` to `docker build`. The build ends with
+`Successfully tagged cloakchain-artifact:latest` (or `naming to docker.io/library/cloakchain-artifact`).
+
+### Testing the Environment
+
+```bash
+mkdir -p results
+docker run --rm -it -v "$PWD/results:/artifact/results" cloakchain-artifact artifact/run.sh test bench
+```
+
+This takes about 5 minutes. Expected output:
+
+```
+=== unit tests ===
+[  PASSED  ] 144 tests.
+test result: ok. ...                         (hidden-wallet library tests)
+--execute: checking GenesisSpendCircuit's constraints only (no proving)
+  constraints: ...
+  satisfied:   true
+=== cloakchain-scan bench ===
+candidate check (not addressed to us): 0.19 ms per candidate (n=50000, false accepts=0)
+...
+```
+
+The 144 unit tests cover the covert transport (scalar lifts, Elligator-2 key agreement, root
+authentication, data nodes, and an end-to-end run over real CLSAG signing and verification) and
+Monero's ring signatures, which check that the signing hook leaves ordinary signing unchanged.
+
+## Artifact Evaluation
+
+### Main Results and Claims
+
+#### Main Result 1: Spend proof cost (Table 1, abstract)
+
+For each hidden-transaction shape (1 or 2 inputs, 1 or 2 outputs), the spend proof has the
+constraint count, generation time, verification time, proof size, published size and peak memory
+of Table 1. Proofs are a constant 380 bytes and verify in under 55 ms, while generation takes
+40–83 s and grows with the number of inputs (§9 "Results").
+
+#### Main Result 2: Duplicate serial numbers (Table 2a)
+
+A recipient proves copies of a serial number harmless with fold proofs of up to 64 copies each:
+1 and 50 copies need one fold proof, and 100 copies need two, at a constant cost per fold proof
+(§9 "Duplicate serial numbers").
+
+#### Main Result 3: Carriers per hidden transaction (Table 2b, abstract)
+
+A 918-byte (1-in/1-out) hidden transaction needs 6 public transactions with 1 input or 4 with
+2 inputs; a 1371-byte (2-in/2-out) one needs 8 or 5. Overall, 4 to 8 carriers (§9, Appendix B.5).
+
+#### Main Result 4: Transaction generation time (Fig. 5)
+
+A CloakChain public transaction takes as long as a vanilla one (about 0.35 s with 1 input and
+0.45 s with 2), since embedding adds under 1 ms. A hidden transaction takes 40.4 s with 1 input
+and 82.7 s with 2 (§9, Fig. 5).
+
+#### Main Result 5: Session overhead (§9 "Session Overhead")
+
+The proving keys take 529 MB, the hidden state grows by 475 B per history slot, replaying a slot
+costs 7.6 ms on 8 cores, and checking a candidate for a payment costs 0.19 ms.
+
+#### Main Result 6: Complete system (§7)
+
+Hidden transactions travel hidden wallet → public wallet → Monero chain → recipient's scanner →
+recipient's hidden wallet, which verifies the proof and accepts the coin. The transport delivers
+every payload byte for byte, and no cover candidate is accepted.
+
+### Experiments
+
+All experiments are stages of `artifact/run.sh`, run inside the container:
+
+```bash
+docker run --rm -it -v "$PWD/results:/artifact/results" cloakchain-artifact artifact/run.sh quick   # or: full
+```
+
+Each stage writes a log to `results/<date>-<time>/`. The final `report` stage compares every value
+with the paper and writes `report.md`: exact values (constraint counts, sizes, carrier and
+fold-proof counts) must match, and times and memory must be within 5% on the paper's hardware.
+Single stages can be run as `artifact/run.sh <stage> ... report`; for the report to find their
+logs, pass the same directory with `-e RESULTS=/artifact/results/<dir>`.
+
+#### Experiment 1: Unit tests and constraint check (stage `test`)
+- Time: about 5 compute-minutes
+- Supports: Main Result 6
+- Expected: all transport and ring-signature unit tests pass; the hidden-wallet library tests
+  pass; the genesis circuit's constraints are satisfied.
+
+#### Experiment 2: Per-candidate cost (stage `bench`)
+- Time: about 1 compute-minute
+- Supports: Main Results 4 and 5
+- Expected: the candidate check costs about 0.19 ms with 0 false accepts, and the sender's extra
+  work per 918-byte payload is under 1 ms.
+
+#### Experiment 3: Public transport (stage `transport`)
+- Time: about 15 compute-minutes (two runs)
+- Supports: Main Results 3, 4 and 6
+- Starts a private chain and sends pseudo-random 918-byte and 1371-byte payloads through the
+  public wallet, once with 2-input carriers (`transfer`) and once with 1-input carriers
+  (`sweep_single`). The recipient's `cloakchain-scan` must recover each payload byte for byte.
+- Expected: carriers 6/8 (1-input) and 4/5 (2-input) for 918/1371 bytes; vanilla and carrier
+  transactions take the same time (Fig. 5 public bars).
+
+#### Experiment 4: End-to-end flow (stages `e2e`, and `e2e1` in the full run)
+- Time: about 15 compute-minutes per run
+- Supports: Main Results 3, 4 and 6
+- Genesis mints a coin to Alice, Alice pays Bob, and Bob pays Carol, all as 1-input/1-output
+  hidden transactions. Every proof is real, and every entry travels through the public wallet,
+  the chain and the scanner before the recipient verifies and accepts it.
+- Expected: three coins accepted, 4 carriers per hidden transaction with 2-input carriers (`e2e`)
+  and 6 with 1-input carriers (`e2e1`), and Table 1's 1-in/1-out numbers in the proof table.
+
+#### Experiment 5: Spend proofs (stage `grid1` in the quick run, `grid` in the full run)
+- Time: about 10 compute-minutes per shape (the full run does four)
+- Supports: Main Results 1 and 4
+- Proves a spend for each shape with Groth16, in a subprocess that reports its own peak memory.
+- Expected: Table 1, row by row.
+
+#### Experiment 6: Fold proofs (stage `copies`, full run only)
+- Time: about 35 compute-minutes
+- Supports: Main Result 2
+- Runs the whole proof chain with 1, 50 and 100 copies of Alice's serial number ordered before
+  her transaction; Bob folds them before spending.
+- Expected: 1, 1 and 2 fold proofs; total fold-and-wrap time 87.8, 87.9 and 175.8 s.
+
+#### Experiment 7: Wallet state (stage `state`, full run only)
+- Time: about 5 compute-minutes
+- Supports: Main Result 5
+- Replays 20,000 fresh history slots in parallel (checked against a sequential replay) and
+  measures the persisted state per slot and the size of the proving keys.
+- Expected: 475 B per slot, about 7.6 ms per slot on 8 cores, proving keys 529 MB.
+
+## Limitations
+
+- **Timing depends on hardware.** Constraint counts, sizes and carrier and fold-proof counts are
+  exact on any machine. Times and memory reproduce within 5% only on hardware like the paper's
+  (8-core AMD EPYC 9R14, 16 GB); on other machines they scale with CPU speed.
+- **Private regtest chain instead of a public test network.** The chain enforces Monero's mainnet
+  consensus rules (hard fork v16: CLSAG over 16-member rings, Bulletproofs+), but blocks are mined
+  on demand, so the experiments take minutes instead of hours. Network propagation is not part of
+  any claim.
+- **End-to-End Latency (§9) is an analytical estimate.** It depends on how often a user issues
+  public transactions, so it is not measured. The confirmation wait before the root
+  (`--cloak-confirmations`, 10 blocks) is exercised.
+- **Session Overhead's storage throughput (4.5 MB/s) and transaction rate (28,000 per day) are
+  cited figures.** The artifact measures the quantities they multiply: key size, state per slot,
+  replay time and check time.
+- **Shapes carried end to end.** The end-to-end flow uses 1-input/1-output hidden transactions.
+  The other shapes are proven standalone (Experiment 5), and the transport of a 1371-byte payload
+  is checked with a pseudo-random payload of that size (Experiment 3).
+- **History slots.** The hidden wallet replays its history from the hidden transactions it
+  recovers; the paper's construction treats every candidate on the chain as a slot. The replay
+  cost per slot (Experiment 7) is the same either way. The entry ρ is carried as 96 bytes
+  (the low 32 bytes of the serial number, commitment and tag) and is not checked against the
+  hidden wallet's 753-bit values.
+- **Carriers are self-transfers issued by the harness**, and the "vanilla" baseline is the same
+  wallet binary with nothing queued (its code path then never touches the transport).
+- **GM17.** The paper reports Groth16 numbers, and the artifact measures Groth16
+  (`--features groth16`). Building without that feature uses GM17.
+- **Providers and ProxySpend (§8)** are protocol designs with no evaluation in the paper and are
+  not part of this artifact. The transport they would use is DataHide, which the artifact includes.
+
+## Notes on Reusability
+
+- **Covert transport as a library:** `monero/src/cloakchain/datahide.{h,cpp}` depends only on
+  Monero's C crypto. It can carry any payload, such as ProxySpend's signed transactions: write a
+  job file with `Y`, an optional `rho`, and a `payload` into a wallet's `--cloak-dir` outbox.
+- **Receiver:** `cloakchain-scan scan` recovers payloads for a key from any Monero daemon (regtest,
+  stagenet or mainnet) and can dump every candidate in chain order (`--candidates`) for other
+  scanners.
+- **Harness:** `cloakkchain --e2e` drives any number of wallets through `monero-wallet-rpc`, on
+  regtest or on a live network (omit `--regtest`), and `--transport-only` tests the transport
+  with arbitrary payload sizes.
+- **Proof system:** the circuits in `circuit-spend/` and `circuit-wrap/` are plain arkworks R1CS
+  and can be re-targeted to other recursion-friendly cycles or extended to more inputs and outputs.
+- **Report:** `artifact/report.py` holds the paper's values in one place, so a re-run on other
+  hardware shows each deviation directly.

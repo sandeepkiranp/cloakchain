@@ -123,6 +123,13 @@ struct Args {
     /// `--e2e`: ordinary transfers per sender before any job (vanilla baseline).
     #[arg(long, default_value_t = 10)]
     baseline: usize,
+    /// `--e2e`: run the public transport alone (no proving) with pseudo-random
+    /// payloads of `--transport-sizes` bytes.
+    #[arg(long)]
+    transport_only: bool,
+    /// `--e2e --transport-only`: comma-separated payload sizes in bytes.
+    #[arg(long, default_value = "918,1371")]
+    transport_sizes: String,
     /// `--e2e`: give up on a post or a recovery after this many seconds.
     #[arg(long, default_value_t = 7200)]
     e2e_timeout: u64,
@@ -775,7 +782,7 @@ fn main() {
                 (party.to_string(), rpc.to_string())
             })
             .collect();
-        e2e::run_e2e(e2e::Config {
+        let cfg = e2e::Config {
             work: args.e2e_work.into(),
             scan_bin: args.scan_bin.into(),
             daemon: args.daemon,
@@ -786,7 +793,14 @@ fn main() {
             confirmations: args.confirmations,
             baseline: args.baseline,
             timeout: std::time::Duration::from_secs(args.e2e_timeout),
-        });
+        };
+        if args.transport_only {
+            let sizes: Vec<usize> =
+                args.transport_sizes.split(',').map(|s| s.trim().parse().expect("--transport-sizes takes numbers")).collect();
+            e2e::run_transport(cfg, &sizes);
+        } else {
+            e2e::run_e2e(cfg);
+        }
         return;
     }
 

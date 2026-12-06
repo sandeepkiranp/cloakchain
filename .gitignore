@@ -17,3 +17,6 @@ pgo-data.profdata
 
 # Env
 .env
+# Artifact runs
+results/
+e2e-work/

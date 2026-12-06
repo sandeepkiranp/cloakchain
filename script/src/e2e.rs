@@ -247,10 +247,9 @@ fn rho_of(entry: &BoardEntry) -> String {
 
 /// Hands `entry` to `wallet`'s transport for the holder of `recipient_y` and
 /// drives ordinary transfers until the root is committed.
-fn post(cfg: &Config, seq: usize, label: &str, wallet: &PublicWallet, recipient_y: &str, entry: &BoardEntry) -> Posted {
+fn post(cfg: &Config, seq: usize, label: &str, wallet: &PublicWallet, recipient_y: &str, payload: &[u8], rho: &str) -> Posted {
     let id = format!("{seq:03}_{}", label.replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
-    let payload = entry.to_bytes();
-    let job = format!("Y {recipient_y}\nrho {}\npayload {}\n", rho_of(entry), hex::encode(&payload));
+    let job = format!("Y {recipient_y}\nrho {rho}\npayload {}\n", hex::encode(payload));
     let tmp = wallet.cloak.join("outbox").join(format!("{id}.tmp"));
     fs::write(&tmp, job).unwrap();
     fs::rename(&tmp, wallet.cloak.join("outbox").join(format!("{id}.job"))).unwrap();
@@ -314,7 +313,7 @@ fn post(cfg: &Config, seq: usize, label: &str, wallet: &PublicWallet, recipient_
 
 /// Runs the recipient's scanner until it recovers the payload rooted in
 /// `posted.root_txid`, and parses it.
-fn recover(cfg: &Config, party: &str, miner: &str, posted: &mut Posted) -> BoardEntry {
+fn recover(cfg: &Config, party: &str, miner: &str, posted: &mut Posted) -> Vec<u8> {
     let dir = cfg.work.join(party);
     let out_dir = dir.join("scan");
     let t0 = Instant::now();
@@ -353,7 +352,7 @@ fn recover(cfg: &Config, party: &str, miner: &str, posted: &mut Posted) -> Board
                 let bytes = hex::decode(hex_payload.trim()).expect("payload hex");
                 posted.recover_secs = t0.elapsed().as_secs_f64();
                 println!("  [{party}] recovered {} bytes from root {}", bytes.len(), posted.root_txid);
-                return BoardEntry::from_bytes(&bytes).expect("the recovered payload must parse as an entry");
+                return bytes;
             }
         }
         advance(cfg, miner, 1);
@@ -448,8 +447,8 @@ pub fn run_e2e(cfg: Config) {
     let genesis_coin = coin(0xA1, 100, genesis.pk_p);
     let alice_coin = coin(0xA2, 100, alice.pk_p);
     let mint = prove_spend("Genesis mint", &keys, &history, &genesis, std::slice::from_ref(&genesis_coin), &[(alice_coin.clone(), alice.enc_pk)], &[], &mut stats);
-    let mut posted = post(&cfg, 1, "genesis mint", &w_genesis, &y_alice, &mint.entry);
-    let entry = recover(&cfg, "alice", &w_genesis.address, &mut posted);
+    let mut posted = post(&cfg, 1, "genesis mint", &w_genesis, &y_alice, &mint.entry.to_bytes(), &rho_of(&mint.entry));
+    let entry = BoardEntry::from_bytes(&recover(&cfg, "alice", &w_genesis.address, &mut posted)).expect("the recovered payload must parse as an entry");
     assert_eq!(entry, mint.entry, "the transport must deliver the entry unchanged");
     posts.push(posted);
     let mint = ProvenSpend { entry, proven: mint.proven };
@@ -470,8 +469,8 @@ pub fn run_e2e(cfg: Config) {
         &[Parent { spend: &mint, slot: mint_slot, latest: &mint.proven, wrapped: &wrapped_mint }],
         &mut stats,
     );
-    let mut posted = post(&cfg, 2, "alice to bob", &w_alice, &y_bob, &alice_spend.entry);
-    let entry = recover(&cfg, "bob", &w_alice.address, &mut posted);
+    let mut posted = post(&cfg, 2, "alice to bob", &w_alice, &y_bob, &alice_spend.entry.to_bytes(), &rho_of(&alice_spend.entry));
+    let entry = BoardEntry::from_bytes(&recover(&cfg, "bob", &w_alice.address, &mut posted)).expect("the recovered payload must parse as an entry");
     assert_eq!(entry, alice_spend.entry, "the transport must deliver the entry unchanged");
     posts.push(posted);
     let alice_spend = ProvenSpend { entry, proven: alice_spend.proven };
@@ -493,8 +492,8 @@ pub fn run_e2e(cfg: Config) {
         &[Parent { spend: &alice_spend, slot: alice_slot, latest: &latest_alice, wrapped: &wrapped_latest }],
         &mut stats,
     );
-    let mut posted = post(&cfg, 3, "bob to carol", &w_bob, &y_carol, &bob_spend.entry);
-    let entry = recover(&cfg, "carol", &w_bob.address, &mut posted);
+    let mut posted = post(&cfg, 3, "bob to carol", &w_bob, &y_carol, &bob_spend.entry.to_bytes(), &rho_of(&bob_spend.entry));
+    let entry = BoardEntry::from_bytes(&recover(&cfg, "carol", &w_bob.address, &mut posted)).expect("the recovered payload must parse as an entry");
     assert_eq!(entry, bob_spend.entry, "the transport must deliver the entry unchanged");
     posts.push(posted);
     let bob_spend = ProvenSpend { entry, proven: bob_spend.proven };
@@ -506,14 +505,21 @@ pub fn run_e2e(cfg: Config) {
     print_setup_table(&setup_stats);
     print_prove_table(&stats);
 
+    print_transport(&cfg, &posts, &vanilla_secs);
+    Keys::remove_proving_keys();
+}
+
+/// The public-transport table: per payload, its carriers and timings, and the
+/// vanilla vs carrier transaction-generation times (Table 2b, Fig. 5).
+fn print_transport(cfg: &Config, posts: &[Posted], vanilla_secs: &[f64]) {
     let mode = if cfg.carrier_mode == "sweep-single" { "sweep_single carriers (1 input, 2 outputs)".to_string() } else { format!("transfer carriers of {} atomic units", cfg.carrier_amount) };
     println!("\nPublic transport ({} chain, {mode})", if cfg.regtest { "regtest" } else { "live" });
     println!(
         "{:<16} {:>7} {:>6} {:>9} {:>11} {:>10} {:>11} {:>16}",
-        "Hidden tx", "Bytes", "Nodes", "Carriers", "Carrier tx", "Post", "Recover", "Scan (RPC walk)"
+        "Payload", "Bytes", "Nodes", "Carriers", "Carrier tx", "Post", "Recover", "Scan (RPC walk)"
     );
     let mut all_carrier = Vec::new();
-    for p in &posts {
+    for p in posts {
         all_carrier.extend_from_slice(&p.carrier_secs);
         println!(
             "{:<16} {:>7} {:>6} {:>9} {:>10.2}s {:>9.0}s {:>10.0}s {:>7.1}s/{:<6}",
@@ -533,8 +539,8 @@ pub fn run_e2e(cfg: Config) {
     }
     println!(
         "Public transaction generation: vanilla {:.3}s ± {:.3} (n={}), carrying hidden data {:.3}s ± {:.3} (n={})",
-        mean(&vanilla_secs),
-        stddev(&vanilla_secs),
+        mean(vanilla_secs),
+        stddev(vanilla_secs),
         vanilla_secs.len(),
         mean(&all_carrier),
         stddev(&all_carrier),
@@ -542,6 +548,60 @@ pub fn run_e2e(cfg: Config) {
     );
     println!("Carrier inputs per transaction are listed in <work>/<recipient>/scan/candidates.txt.");
     println!("Per-candidate check cost in isolation: cloakchain-scan bench.");
-    Keys::remove_proving_keys();
 }
 
+/// Deterministic pseudo-random bytes (SHA-256 in counter mode).
+fn pseudo_random(n: usize, seed: u64) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut out = Vec::with_capacity(n + 32);
+    let mut ctr = 0u64;
+    while out.len() < n {
+        let mut h = Sha256::new();
+        h.update(b"cloakchain-artifact");
+        h.update(seed.to_le_bytes());
+        h.update(ctr.to_le_bytes());
+        out.extend_from_slice(&h.finalize());
+        ctr += 1;
+    }
+    out.truncate(n);
+    out
+}
+
+/// `--e2e --transport-only`: the public transport alone, with no proving. The
+/// genesis party's public wallet carries pseudo-random payloads of the given
+/// sizes (by default the paper's 918 B and 1371 B hidden transactions) to Carol's
+/// scanner, which must recover them byte for byte. Checks Table 2b's carrier
+/// counts and Fig. 5's public-wallet times for the configured carrier shape.
+pub fn run_transport(cfg: Config, sizes: &[usize]) {
+    assert!(matches!(cfg.carrier_mode.as_str(), "transfer" | "sweep-single"), "--carrier-mode is transfer or sweep-single");
+    fs::create_dir_all(&cfg.work).unwrap();
+    let y_carol = datahide_key(&cfg, "carol");
+    let w = PublicWallet::open(&cfg, "genesis");
+    let senders = [&w];
+    if cfg.regtest {
+        println!("Mining 150 blocks to genesis's public wallet");
+        advance(&cfg, &w.address, 150);
+        advance(&cfg, &w.address, 70); // unlock all coinbase outputs
+    }
+    w.refresh();
+    println!("genesis: unlocked balance {} atomic units", w.unlocked_balance());
+    let mut vanilla_secs = Vec::new();
+    let _ = w.send(&cfg); // warm-up, discarded
+    advance(&cfg, &w.address, 1);
+    w.refresh();
+    vanilla_baseline(&cfg, &senders, cfg.baseline.div_ceil(2), &mut vanilla_secs);
+
+    let mut posts = Vec::new();
+    for (i, &n) in sizes.iter().enumerate() {
+        let payload = pseudo_random(n, i as u64);
+        let rho = hex::encode(pseudo_random(96, 1000 + i as u64));
+        let mut posted = post(&cfg, i + 1, &format!("payload {n} B"), &w, &y_carol, &payload, &rho);
+        let got = recover(&cfg, "carol", &w.address, &mut posted);
+        assert_eq!(got, payload, "the transport must deliver the payload unchanged");
+        println!("  [carol] payload of {n} B recovered byte for byte");
+        posts.push(posted);
+    }
+    vanilla_baseline(&cfg, &senders, cfg.baseline / 2, &mut vanilla_secs);
+    print_transport(&cfg, &posts, &vanilla_secs);
+    println!("Transport check passed: {} payload(s) delivered.", posts.len());
+}

@@ -1,91 +1,38 @@
-# SP1 Project Template
+# CloakChain
 
-This is a template for creating an end-to-end [SP1](https://github.com/succinctlabs/sp1) project
-that can generate a proof of any RISC-V program.
+Plausibly deniable payments carried by ordinary Monero transactions. This
+repository is the artifact of the PoPETs paper *Plausibly Deniable Payments over
+Public Blockchains under Coercion*. To reproduce the paper's results, follow
+**[ARTIFACT-APPENDIX.md](ARTIFACT-APPENDIX.md)**.
 
-## Requirements
+It has two parts:
 
-- [Rust](https://rustup.rs/)
-- [SP1](https://docs.succinct.xyz/docs/sp1/getting-started/install)
+| Part | Where | What it is |
+|---|---|---|
+| Hidden wallet | this repository | Hidden transfers proven with recursive Groth16/GM17 proofs over the MNT4-753/MNT6-753 cycle (paper §5, §7.1) |
+| Public wallet | [`monero/`](monero) (git submodule) | A Monero fork whose wallet hides the hidden wallet's transactions in the free responses of CLSAG ring signatures, plus the `cloakchain-scan` receiver (paper §7.2, Appendix B) |
 
-## Running the Project
+## Layout
 
-There are 3 main ways to run this project: execute a program, generate a core proof, and
-generate an EVM-compatible proof.
+- `lib/`: coins, board entries, history and serial-number accumulators, Poseidon hashing
+- `circuit-spend/`: the mint, spend and fold circuits
+- `circuit-wrap/`: the MNT6 wrapper that lets the next spend verify a proof recursively
+- `vendor/ark-gm17/`: the GM17 prover (arkworks, MIT/Apache-2.0)
+- `script/`: the `cloakkchain` driver: proof benchmarks (`--grid-cell`, `--prove`,
+  `--state-bench`) and the end-to-end flow through the public wallet (`--e2e`)
+- `artifact/`: Dockerfile, `run.sh` (reproduces the evaluation) and `report.py`
+  (compares a run with the paper)
 
-### Build the Program
-
-The program is automatically built through `script/build.rs` when the script is built.
-
-### Execute the Program
-
-To run the program without generating a proof:
-
-```sh
-cd script
-cargo run --release -- --execute
-```
-
-This will execute the program and display the output.
-
-### Generate an SP1 Core Proof
-
-To generate an SP1 [core proof](https://docs.succinct.xyz/docs/next/sp1/generating-proofs/proof-types#core-default) for your program:
+## Quick start
 
 ```sh
-cd script
-cargo run --release -- --prove
+git clone --recursive <this repository>
+cd cloakchain
+docker build -f artifact/Dockerfile -t cloakchain-artifact .
+docker run --rm -it -v "$PWD/results:/artifact/results" cloakchain-artifact artifact/run.sh quick
 ```
 
-### Generate an EVM-Compatible Proof
+## License
 
-> [!WARNING]
-> You will need at least 16GB RAM to generate a Groth16 or PLONK proof. View the [SP1 docs](https://docs.succinct.xyz/docs/next/sp1/getting-started/hardware-requirements#local-proving) for more information.
-
-Generating a proof that is cheap to verify on the EVM (e.g. Groth16 or PLONK) is more intensive than generating a core proof.
-
-To generate a Groth16 proof:
-
-```sh
-cd script
-cargo run --release --bin evm -- --system groth16
-```
-
-To generate a PLONK proof:
-
-```sh
-cargo run --release --bin evm -- --system plonk
-```
-
-These commands will also generate fixtures that can be used to test the verification of SP1 proofs
-inside Solidity.
-
-### Retrieve the Verification Key
-
-To retrieve your `programVKey` for your on-chain contract, run the following command in `script`:
-
-```sh
-cargo run --release --bin vkey
-```
-
-## Using the Prover Network
-
-We highly recommend using the Succinct Prover Network for any non-trivial programs or benchmarking purposes. For more information, see the [quickstart guide](https://docs.succinct.xyz/docs/next/sp1/prover-network/quickstart).
-
-To get started, copy the example environment file:
-
-```sh
-cp .env.example .env
-```
-
-Then, set the `SP1_PROVER` environment variable to `network` and set the `NETWORK_PRIVATE_KEY`
-environment variable to your whitelisted private key.
-
-For example, to generate an EVM-compatible proof using the prover network, run the following
-command:
-
-```sh
-SP1_PROVER=network NETWORK_PRIVATE_KEY=... cargo run --release --bin evm
-```
-# cloakchain
-# cloakchain
+The hidden wallet is MIT-licensed ([LICENSE-MIT](LICENSE-MIT)); `vendor/ark-gm17` keeps its
+MIT/Apache-2.0 license. The Monero fork keeps Monero's BSD 3-clause license.
