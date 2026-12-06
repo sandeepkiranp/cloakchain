@@ -66,6 +66,9 @@ use cloakkchain_lib::{
     OwnerScalar, Transaction, EK_SALT,
 };
 
+#[path = "../e2e.rs"]
+mod e2e;
+
 // ---- CLI args ---------------------------------------------------------------
 
 #[derive(Parser, Debug)]
@@ -86,6 +89,39 @@ struct Args {
     /// paper's session-storage estimate. See `run_state_bench`.
     #[arg(long)]
     state_bench: bool,
+    /// The complete flow through the Monero public wallets (CloakChain fork) and
+    /// a real chain, 1-input/1-output spends only (`--features single-output`).
+    /// See `e2e.rs`.
+    #[arg(long)]
+    e2e: bool,
+    /// `--e2e` working directory: per-party cloak queues, keys and scans.
+    #[arg(long, default_value = "e2e-work")]
+    e2e_work: String,
+    /// `--e2e`: path to the fork's `cloakchain-scan` binary.
+    #[arg(long, default_value = "cloakchain-scan")]
+    scan_bin: String,
+    /// `--e2e`: monerod RPC host:port.
+    #[arg(long, default_value = "127.0.0.1:18081")]
+    daemon: String,
+    /// `--e2e`: `party=host:port` of each sender's monero-wallet-rpc
+    /// (genesis, alice, bob), each started with `--cloak-dir <work>/<party>/cloak`.
+    #[arg(long = "wallet-rpc")]
+    wallet_rpc: Vec<String>,
+    /// `--e2e`: the daemon runs `--regtest`; the harness mines blocks itself.
+    #[arg(long)]
+    regtest: bool,
+    /// `--e2e`: atomic units each carrier transfer sends (to its own wallet).
+    #[arg(long, default_value_t = 1_000_000_000_000)]
+    carrier_amount: u64,
+    /// `--e2e`: the wallets' `--cloak-confirmations`.
+    #[arg(long, default_value_t = 10)]
+    confirmations: u64,
+    /// `--e2e`: ordinary transfers per sender before any job (vanilla baseline).
+    #[arg(long, default_value_t = 5)]
+    baseline: usize,
+    /// `--e2e`: give up on a post or a recovery after this many seconds.
+    #[arg(long, default_value_t = 7200)]
+    e2e_timeout: u64,
     /// How many history slots `--state-bench` replays.
     #[arg(long, default_value_t = 20_000)]
     slots: usize,
@@ -723,6 +759,29 @@ fn main() {
 
     if args.state_bench {
         run_state_bench(args.slots);
+        return;
+    }
+
+    if args.e2e {
+        let wallets = args
+            .wallet_rpc
+            .iter()
+            .map(|w| {
+                let (party, rpc) = w.split_once('=').expect("--wallet-rpc takes party=host:port");
+                (party.to_string(), rpc.to_string())
+            })
+            .collect();
+        e2e::run_e2e(e2e::Config {
+            work: args.e2e_work.into(),
+            scan_bin: args.scan_bin.into(),
+            daemon: args.daemon,
+            wallets,
+            regtest: args.regtest,
+            carrier_amount: args.carrier_amount,
+            confirmations: args.confirmations,
+            baseline: args.baseline,
+            timeout: std::time::Duration::from_secs(args.e2e_timeout),
+        });
         return;
     }
 

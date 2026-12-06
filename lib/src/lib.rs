@@ -443,6 +443,12 @@ impl BoardEntry {
         bincode::Options::serialize(compact(), self).expect("BoardEntry is always serializable")
     }
 
+    /// Parses bytes posted by [`to_bytes`](Self::to_bytes), e.g. a payload the
+    /// public wallet's transport delivered.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        bincode::Options::deserialize(compact(), bytes).ok()
+    }
+
     /// The inputs a wallet replays from this entry, whatever was posted: at
     /// most [`MAX_INPUTS`], in order, and a missing tag reads as the
     /// all-zero junk one. Total, since every host transaction gets replayed and
