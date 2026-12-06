@@ -20,3 +20,4 @@ pgo-data.profdata
 # Artifact runs
 results/
 e2e-work/
+__pycache__/
