@@ -1,7 +1,9 @@
 # Build environment for the CloakChain artifact (see ARTIFACT-APPENDIX.md).
 #
 #   git submodule update --init --recursive        # fetches the Monero fork and its submodules
-#   docker build -f artifact/Dockerfile -t cloakchain-artifact .
+#   docker build -f artifact/Dockerfile -t cloakchain-artifact \
+#     --build-arg CLOAKCHAIN_COMMIT=$(git rev-parse --short HEAD) \
+#     --build-arg MONERO_COMMIT=$(git -C monero rev-parse --short HEAD) .
 #   docker run --rm -it -v "$PWD/results:/artifact/results" cloakchain-artifact artifact/run.sh quick
 #
 # Pinned: base image digest, Rust toolchain (rust-toolchain), Rust crates (Cargo.lock),
@@ -46,4 +48,8 @@ RUN cargo build --release --locked -p cloakkchain-script --features groth16 \
 COPY artifact /artifact/artifact
 COPY ARTIFACT-APPENDIX.md README.md /artifact/
 ENV MONERO_BIN=/artifact/monero/build/release/bin
+# The commits this image was built from (the build context has no .git), recorded in every run
+ARG CLOAKCHAIN_COMMIT=unknown
+ARG MONERO_COMMIT=unknown
+ENV CLOAKCHAIN_COMMIT=$CLOAKCHAIN_COMMIT MONERO_COMMIT=$MONERO_COMMIT
 CMD ["bash"]

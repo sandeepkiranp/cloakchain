@@ -31,13 +31,26 @@ def exact(item, qty, paper, measured):
         rows.append((item, qty, paper, measured, "match" if measured == paper else "MISMATCH"))
 
 
-def close(item, qty, paper, measured, unit=""):
+def close(item, qty, paper, measured, unit="", half=None):
+    """`paper` is the value as printed in the paper. A printed value stands for the
+    interval its last digit implies (0.19 means 0.185 to 0.195); `half` overrides
+    that half-width when the paper prints the value in another unit. The 5%
+    tolerance is applied to that interval."""
     if measured is None:
         rows.append((item, qty, f"{paper}{unit}", "not run", "-"))
         return
-    dev = (measured - paper) / paper
-    status = "within 5%" if abs(dev) <= TOL else f"differs by {dev:+.1%}"
-    rows.append((item, qty, f"{paper}{unit}", f"{measured:g}{unit}", status))
+    text = str(paper)
+    if half is None:
+        decimals = len(text.split(".")[1]) if "." in text else 0
+        half = 0.5 * 10 ** -decimals
+    value = float(paper)
+    lo, hi = (value - half) * (1 - TOL), (value + half) * (1 + TOL)
+    if lo <= measured <= hi:
+        status = "within 5%"
+    else:
+        edge = value - half if measured < lo else value + half
+        status = f"differs by {(measured - edge) / edge:+.1%}"
+    rows.append((item, qty, f"{text}{unit}", f"{measured:g}{unit}", status))
 
 
 def at_most(item, qty, bound, measured, unit=""):
@@ -48,11 +61,11 @@ def at_most(item, qty, bound, measured, unit=""):
 
 
 # ---- Table 1: spend proofs (grid cells) ---------------------------------------------
-TABLE1 = {  # shape: constraints (K), prove (s), verify (ms), proof (B), total (B), peak (MB)
-    "1in-1out": (280.5, 40.0, 44.5, 380, 918, 2370),
-    "2in-1out": (632.2, 82.0, 49.0, 380, 1203, 5220),
-    "1in-2out": (286.0, 40.4, 46.8, 380, 1086, 2400),
-    "2in-2out": (642.5, 82.7, 51.1, 380, 1371, 5260),
+TABLE1 = {  # shape: constraints (K), prove (s), verify (ms), proof (B), total (B), peak (MB), as printed
+    "1in-1out": ("280.5", "40.0", "44.5", 380, 918, "2370"),
+    "2in-1out": ("632.2", "82.0", "49.0", 380, 1203, "5220"),
+    "1in-2out": ("286.0", "40.4", "46.8", 380, 1086, "2400"),
+    "2in-2out": ("642.5", "82.7", "51.1", 380, 1371, "5260"),
 }
 SPEND_ROW = re.compile(r"^Alice's spend \(([^)]*)\)\s+\d+\s+([\d.]+)K\s+([\d.]+) s\s+([\d.]+) ms\s+(\d+) B\s+(\d+) B\s+([\d.]+) MB", re.M)
 measured_prove = {}
@@ -76,7 +89,7 @@ for shape, (k, prove, verify, proof, total, peak) in TABLE1.items():
     close(item, "peak memory", peak, mpeak, " MB")
 
 # ---- Table 2a: fold proofs for duplicate serial numbers ----------------------------
-TABLE2A = {1: (1, 87.8), 50: (1, 87.9), 100: (2, 175.8)}
+TABLE2A = {1: (1, "87.8"), 50: (1, "87.9"), 100: (2, "175.8")}
 FOLD = re.compile(r"^Fold copies \S+\s+\d+\s+[\d.]+K\s+([\d.]+) s\s+[\d.]+ ms\s+\d+ B\s+\S+\s+([\d.]+) MB", re.M)
 WRAPF = re.compile(r"^Wrap fold \S+\s+\d+\s+[\d.]+K\s+([\d.]+) s", re.M)
 fold_peaks = []
@@ -93,11 +106,11 @@ for n, (folds, total) in TABLE2A.items():
     exact(item, "fold proofs", folds, len(f))
     close(item, "total time (fold + wrap)", total, round(sum(float(t) for t, _ in f) + sum(float(t) for t in w), 1), " s")
 if fold_peaks:
-    close("Table 2a", "fold peak memory", 2500, max(fold_peaks), " MB")
+    close("Table 2a", "fold peak memory", "2500", max(fold_peaks), " MB", half=50)  # printed as 2.5 GB
 
 # ---- Table 2b and Fig. 5 (public wallet): transport and end-to-end runs ------------
 TABLE2B = {(918, "1in,2out"): 6, (918, "2in,2out"): 4, (1371, "1in,2out"): 8, (1371, "2in,2out"): 5}
-FIG5_PUBLIC = {"1in,2out": (0.35, 0.35), "2in,2out": (0.45, 0.46)}
+FIG5_PUBLIC = {"1in,2out": ("0.35", "0.35"), "2in,2out": ("0.45", "0.46")}  # bar labels
 TRANSPORT_ROW = re.compile(r"^(\S.*?)\s{2,}(\d+)\s+(\d+)\s+(\d+)\s+([\d.]+)s\s+", re.M)
 TIMES = re.compile(r"vanilla ([\d.]+)s.*?carrying hidden data ([\d.]+)s")
 seen_2b = {}
@@ -127,20 +140,20 @@ for shape, (vanilla, cloak) in FIG5_PUBLIC.items():
     if got:
         rows.append((f"Fig. 5 ({shape})", "CloakChain vs vanilla", "same time",
                      f"{(got[1] - got[0]) / got[0]:+.1%}", "match" if abs(got[1] - got[0]) / got[0] <= TOL else "MISMATCH"))
-close("Fig. 5 (1in,2out)", "hidden wallet", 40.4, measured_prove.get("1in-2out"), " s")
-close("Fig. 5 (2in,2out)", "hidden wallet", 82.7, measured_prove.get("2in-2out"), " s")
+close("Fig. 5 (1in,2out)", "hidden wallet", "40.4", measured_prove.get("1in-2out"), " s")
+close("Fig. 5 (2in,2out)", "hidden wallet", "82.7", measured_prove.get("2in-2out"), " s")
 
 # ---- Session Overhead -------------------------------------------------------------
 bench = read("bench.log")
 m = re.search(r"candidate check \(not addressed to us\): ([\d.]+) ms", bench or "")
-close("Session Overhead", "candidate check", 0.19, round(float(m[1]), 3) if m else None, " ms")
+close("Session Overhead", "candidate check", "0.19", round(float(m[1]), 3) if m else None, " ms")
 if bench:
     exact("Session Overhead", "false accepts of cover candidates", 0, int(re.search(r"false accepts=(\d+)", bench)[1]))
 state = read("state-bench.log")
 if state:
     exact("Session Overhead", "state per history slot", "475 B", re.search(r"Persisted state.*?(\d+) B/slot", state)[1] + " B")
-    close("Session Overhead", "proving keys", 529, float(re.search(r"Proving keys\s+([\d.]+) MB", state)[1]), " MB")
-    close("Session Overhead", "replay per slot", 7.6, float(re.search(r"append_batch\)\s+([\d.]+) ms/slot", state)[1]), " ms")
+    close("Session Overhead", "proving keys", "529", float(re.search(r"Proving keys\s+([\d.]+) MB", state)[1]), " MB")
+    close("Session Overhead", "replay per slot", "7.6", float(re.search(r"append_batch\)\s+([\d.]+) ms/slot", state)[1]), " ms")
 else:
     for q in ("state per history slot", "proving keys", "replay per slot"):
         rows.append(("Session Overhead", q, "", "not run", "-"))
@@ -178,7 +191,9 @@ summary = (f"{sum(r[4] in ('match', 'within 5%') for r in rows)} of {sum(r[4] !=
            f"agree with the paper; {len(far)} timing value(s) outside 5%; {len(bad)} mismatch(es).")
 lines += ["", summary,
           "", "Times and memory are hardware-dependent: the 5% tolerance applies on the paper's machine "
-          "(8-core AMD EPYC 9R14, 16 GB). Exact values (constraints, sizes, counts) must match on any machine."]
+          "(8-core AMD EPYC 9R14, 16 GB). Exact values (constraints, sizes, counts) must match on any machine.",
+          "", "A value printed in the paper stands for the interval its last digit implies (0.19 ms means "
+          "0.185 to 0.195 ms), and the 5% tolerance is applied to that interval."]
 text = "\n".join(lines) + "\n"
 open(os.path.join(RUN, "report.md"), "w").write(text)
 for a, b, c, d, e in rows:

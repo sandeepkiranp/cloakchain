@@ -90,10 +90,13 @@ Monero fork keeps Monero's BSD 3-clause license.
 git clone --recursive -b gm17-port https://github.com/sandeepkiranp/cloakchain cloakchain
 cd cloakchain
 git submodule update --init --recursive     # the Monero fork and its own submodules
-docker build -f artifact/Dockerfile -t cloakchain-artifact .
+docker build -f artifact/Dockerfile -t cloakchain-artifact \
+  --build-arg CLOAKCHAIN_COMMIT=$(git rev-parse --short HEAD) \
+  --build-arg MONERO_COMMIT=$(git -C monero rev-parse --short HEAD) .
 ```
 
-On a machine with 8 GB of RAM, add `--build-arg JOBS=2` to `docker build`. The build ends with
+The two build arguments only record which commits the image was built from; every run prints
+them. On a machine with 8 GB of RAM, add `--build-arg JOBS=2` to `docker build`. The build ends with
 `Successfully tagged cloakchain-artifact:latest` (or `naming to docker.io/library/cloakchain-artifact`).
 
 ### Testing the Environment
@@ -171,6 +174,8 @@ docker run --rm -it -v "$PWD/results:/artifact/results" cloakchain-artifact arti
 Each stage writes a log to `results/<date>-<time>/`. The final `report` stage compares every value
 with the paper and writes `report.md`: exact values (constraint counts, sizes, carrier and
 fold-proof counts) must match, and times and memory must be within 5% on the paper's hardware.
+A value as printed in the paper stands for the interval its last digit implies (0.19 ms means
+0.185 to 0.195 ms), and the 5% tolerance applies to that interval.
 Single stages can be run as `artifact/run.sh <stage> ... report`; for the report to find their
 logs, pass the same directory with `-e RESULTS=/artifact/results/<dir>`.
 

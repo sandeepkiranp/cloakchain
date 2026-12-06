@@ -54,8 +54,8 @@ regtest() { # log name, then environment assignments for run_regtest.sh
 
 {
   echo "machine: $(nproc) cores, $(free -g | awk '/Mem:/{print $2}') GB RAM, $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
-  echo "cloakchain: $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)"
-  echo "monero: $(git -C "$REPO/monero" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  echo "cloakchain: $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo "${CLOAKCHAIN_COMMIT:-unknown}")"
+  echo "monero: $(git -C "$REPO/monero" rev-parse --short HEAD 2>/dev/null || echo "${MONERO_COMMIT:-unknown}")"
   echo "stages: $STAGES"
 } | tee "$RESULTS/machine.txt"
 
