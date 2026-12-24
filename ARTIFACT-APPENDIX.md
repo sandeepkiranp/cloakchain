@@ -84,10 +84,19 @@ Monero fork keeps Monero's BSD 3-clause license.
 - Hidden wallet and harness: https://github.com/sandeepkiranp/cloakchain/tree/gm17-port
 - Public wallet (submodule): https://github.com/sandeepkiranp/monero/tree/cloakchain-datahide
 
+The evaluated version is tagged `popets27-artifact-v2` in both repositories (cloakchain commit
+`79ddd68`, Monero fork commit `b7e68d1d3`) and archived on Zenodo:
+
+- Hidden wallet and harness: https://doi.org/10.5281/zenodo.25606967
+- Public wallet: https://doi.org/10.5281/zenodo.25606939
+
+The cloakchain archive does not contain the Monero fork (Zenodo's GitHub archives omit
+submodules); the fork is archived separately, as above.
+
 ### Set Up the Environment
 
 ```bash
-git clone --recursive -b gm17-port https://github.com/sandeepkiranp/cloakchain cloakchain
+git clone --recursive -b popets27-artifact-v2 https://github.com/sandeepkiranp/cloakchain cloakchain
 cd cloakchain
 git submodule update --init --recursive     # the Monero fork and its own submodules
 docker build -f artifact/Dockerfile -t cloakchain-artifact \
