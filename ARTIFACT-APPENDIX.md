@@ -66,9 +66,9 @@ Estimated for an 8-core, 16 GB machine like the paper's.
 
 | Step | Human time | Compute time | Disk |
 |---|---|---|---|
-| Clone and `docker build` | 5 min | 45–60 min (Monero fork about 35 min at 4 jobs) | about 12 GB image |
-| `artifact/run.sh quick` | 5 min | about 15 min | under 3 GB |
-| `artifact/run.sh full` | 5 min | about 70 min | under 6 GB |
+| Clone and `docker build` | 5 min | 45–60 min (Monero fork about 35 min at 4 jobs) | about 2.5 GB image |
+| `artifact/run.sh quick` | 5 min | about 20 min | under 3 GB |
+| `artifact/run.sh full` | 5 min | about 80 min | under 6 GB |
 
 Each experiment's time is listed under Experiments.
 
@@ -98,6 +98,8 @@ docker build -f artifact/Dockerfile -t cloakchain-artifact \
 The two build arguments only record which commits the image was built from; every run prints
 them. On a machine with 8 GB of RAM, add `--build-arg JOBS=2` to `docker build`. The build ends with
 `Successfully tagged cloakchain-artifact:latest` (or `naming to docker.io/library/cloakchain-artifact`).
+Rootless Podman works too: use `podman build` and `podman run` with the same arguments (the
+Dockerfile already sets the apt option a single-uid user namespace needs).
 
 ### Testing the Environment
 
@@ -133,7 +135,8 @@ Monero's ring signatures, which check that the signing hook leaves ordinary sign
 For each hidden-transaction shape (1 or 2 inputs, 1 or 2 outputs), the spend proof has the
 constraint count, generation time, verification time, proof size, published size and peak memory
 of Table 1. Proofs are a constant 380 bytes and verify in under 55 ms, while generation takes
-40–83 s and grows with the number of inputs (§9 "Results").
+40–83 s and grows with the number of inputs: a second input doubles it (2.05×), and a second
+output adds about 1% (§9 "Results").
 
 #### Main Result 2: Duplicate serial numbers (Table 2a)
 
@@ -176,6 +179,15 @@ with the paper and writes `report.md`: exact values (constraint counts, sizes, c
 fold-proof counts) must match, and times and memory must be within 5% on the paper's hardware.
 A value as printed in the paper stands for the interval its last digit implies (0.19 ms means
 0.185 to 0.195 ms), and the 5% tolerance applies to that interval.
+
+On other hardware the report also does the following. It measures the machine's **slowdown**:
+the median ratio of measured to paper times, computed separately for proving and for
+verification, which scale differently. It then re-checks every time that misses 5% on the
+absolute clock at that speed, so a row reads, e.g., "differs by +210%; within 5% at this
+machine's speed (3.10x)". It also checks the paper's **relative claims**, which hold on any
+machine: 2-in vs. 1-in generation time, the cost of a second output, and 50 and 100 vs. 1
+duplicate serial numbers. Verification is the median of 15 calls per proof; each call also
+prepares the verifying key, and its pairings use every core.
 Single stages can be run as `artifact/run.sh <stage> ... report`; for the report to find their
 logs, pass the same directory with `-e RESULTS=/artifact/results/<dir>`.
 
@@ -199,6 +211,9 @@ logs, pass the same directory with `-e RESULTS=/artifact/results/<dir>`.
   (`sweep_single`). The recipient's `cloakchain-scan` must recover each payload byte for byte.
 - Expected: carriers 6/8 (1-input) and 4/5 (2-input) for 918/1371 bytes; vanilla and carrier
   transactions take the same time (Fig. 5 public bars).
+- The table's `Scan` and `Candidates` columns give the wall time of the recipient's walk over the
+  chain via RPC (mostly fetching blocks from the daemon) and the candidates it checked. They are
+  not paper numbers; the per-candidate cost itself is Experiment 2's.
 
 #### Experiment 4: End-to-end flow (stages `e2e`, and `e2e1` in the full run)
 - Time: about 8 compute-minutes per run
@@ -223,18 +238,28 @@ logs, pass the same directory with `-e RESULTS=/artifact/results/<dir>`.
   her transaction; Bob folds them before spending.
 - Expected: 1, 1 and 2 fold proofs; total fold-and-wrap time 87.8, 87.9 and 175.8 s.
 
-#### Experiment 7: Wallet state (stage `state`, full run only)
+#### Experiment 7: Wallet state (stage `state`, quick and full runs)
 - Time: about 6 compute-minutes
 - Supports: Main Result 5
 - Replays 20,000 fresh history slots in parallel (checked against a sequential replay) and
   measures the persisted state per slot and the size of the proving keys.
 - Expected: 475 B per slot, about 7.6 ms per slot on 8 cores, proving keys 529 MB.
 
+#### Experiment 8: GM17 (stage `gm17`, full run only)
+- Time: about 10 compute-minutes, including compiling the GM17 prover
+- Supports: §7.1 (the security analysis relies on GM17; the paper's numbers use Groth16)
+- Sets up all four circuits with GM17 and proves and verifies one 1-input/1-output spend, the
+  same steps as Experiment 5 without the `groth16` feature.
+- Expected: the report's "GM17 spend proof proved and verified" row reads `yes`. The paper gives
+  no GM17 numbers, so this is a functional check only.
+
 ## Limitations
 
 - **Timing depends on hardware.** Constraint counts, sizes and carrier and fold-proof counts are
   exact on any machine. Times and memory reproduce within 5% only on hardware like the paper's
-  (8-core AMD EPYC 9R14, 16 GB); on other machines they scale with CPU speed.
+  (8-core AMD EPYC 9R14, 16 GB); on other machines they scale with CPU speed. The report then
+  re-checks each time at the machine's own speed and checks the paper's ratios (see
+  Experiments).
 - **Private regtest chain instead of a public test network.** The chain enforces Monero's mainnet
   consensus rules (hard fork v16: CLSAG over 16-member rings, Bulletproofs+), but blocks are mined
   on demand, so the experiments take minutes instead of hours. Network propagation is not part of
@@ -256,7 +281,8 @@ logs, pass the same directory with `-e RESULTS=/artifact/results/<dir>`.
 - **Carriers are self-transfers issued by the harness**, and the "vanilla" baseline is the same
   wallet binary with nothing queued (its code path then never touches the transport).
 - **GM17.** The paper reports Groth16 numbers, and the artifact measures Groth16
-  (`--features groth16`). Building without that feature uses GM17.
+  (`--features groth16`). Building without that feature uses GM17; the full run proves and
+  verifies one spend with it (Experiment 8), but the paper gives no GM17 numbers to compare.
 - **Providers and ProxySpend (§8)** are protocol designs with no evaluation in the paper and are
   not part of this artifact. The transport they would use is DataHide, which the artifact includes.
 

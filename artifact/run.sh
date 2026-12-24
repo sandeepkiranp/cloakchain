@@ -2,7 +2,7 @@
 # Reproduces the paper's evaluation (see ARTIFACT-APPENDIX.md).
 #
 #   artifact/run.sh quick        # ~20 min on 8 cores: every claim at reduced scale
-#   artifact/run.sh full         # ~85 min on 8 cores: every number in the paper, plus a GM17 check
+#   artifact/run.sh full         # ~80 min on 8 cores: every number in the paper, plus a GM17 check
 #   artifact/run.sh <stage>...   # individual stages, e.g. "artifact/run.sh bench grid"
 #
 # Stages:
