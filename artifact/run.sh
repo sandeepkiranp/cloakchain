@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Reproduces the paper's evaluation (see ARTIFACT-APPENDIX.md).
 #
-#   artifact/run.sh quick        # ~15 min on 8 cores: every claim at reduced scale
-#   artifact/run.sh full         # ~70 min on 8 cores: every number in the paper
+#   artifact/run.sh quick        # ~20 min on 8 cores: every claim at reduced scale
+#   artifact/run.sh full         # ~85 min on 8 cores: every number in the paper, plus a GM17 check
 #   artifact/run.sh <stage>...   # individual stages, e.g. "artifact/run.sh bench grid"
 #
 # Stages:
@@ -15,6 +15,7 @@
 #   grid       spend proofs, all four shapes                           -> Table 1, Fig. 5 (hidden)
 #   copies     fold proofs for 1, 50 and 100 duplicate serial numbers  -> Table 2a
 #   state      wallet state and replay cost                            -> Session Overhead
+#   gm17       one spend proof with GM17 instead of Groth16             (full only; functional check)
 #   report     compare every log with the paper                        -> results/<run>/report.md
 #
 # Environment: MONERO_BIN (default: the submodule build, or $HOME/monero/build/release/bin),
@@ -37,8 +38,8 @@ export MONERO_BIN
 [ "$(id -u)" = 0 ] && trap 'chown -R --reference="$(dirname "$RESULTS")" "$RESULTS" 2>/dev/null || true' EXIT
 
 case "${1:-quick}" in
-  quick) STAGES="test bench transport e2e grid1 report" ;;
-  full)  STAGES="test bench transport e2e e2e1 grid copies state report" ;;
+  quick) STAGES="test bench transport e2e grid1 state report" ;;
+  full)  STAGES="test bench transport e2e e2e1 grid copies state gm17 report" ;;
   *)     STAGES="$*" ;;
 esac
 
@@ -99,6 +100,11 @@ for stage in $STAGES; do
     state)
       log "state benchmark"
       prove groth16 state-bench --state-bench | tail -n 16 || true ;;
+    gm17)
+      # The security analysis relies on GM17; the paper's numbers use Groth16. This
+      # builds without the groth16 feature, so it compiles the GM17 prover first.
+      log "GM17 spend proof, 1 input / 1 output"
+      prove single-output gm17-1in-1out --grid-cell | grep -A 8 "Proof Statistics" || true ;;
     report)
       log "report"
       python3 "$REPO/artifact/report.py" "$RESULTS" ;;
