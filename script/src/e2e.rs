@@ -515,14 +515,14 @@ fn print_transport(cfg: &Config, posts: &[Posted], vanilla_secs: &[f64]) {
     let mode = if cfg.carrier_mode == "sweep-single" { "sweep_single carriers (1 input, 2 outputs)".to_string() } else { format!("transfer carriers of {} atomic units", cfg.carrier_amount) };
     println!("\nPublic transport ({} chain, {mode})", if cfg.regtest { "regtest" } else { "live" });
     println!(
-        "{:<16} {:>7} {:>6} {:>9} {:>11} {:>10} {:>11} {:>16}",
-        "Payload", "Bytes", "Nodes", "Carriers", "Carrier tx", "Post", "Recover", "Scan (RPC walk)"
+        "{:<16} {:>7} {:>6} {:>9} {:>11} {:>10} {:>11} {:>9} {:>11}",
+        "Payload", "Bytes", "Nodes", "Carriers", "Carrier tx", "Post", "Recover", "Scan", "Candidates"
     );
     let mut all_carrier = Vec::new();
     for p in posts {
         all_carrier.extend_from_slice(&p.carrier_secs);
         println!(
-            "{:<16} {:>7} {:>6} {:>9} {:>10.2}s {:>9.0}s {:>10.0}s {:>7.1}s/{:<6}",
+            "{:<16} {:>7} {:>6} {:>9} {:>10.2}s {:>9.0}s {:>10.0}s {:>8.1}s {:>11}",
             p.label,
             p.entry_bytes,
             p.entry_bytes.div_ceil(208),
@@ -531,7 +531,7 @@ fn print_transport(cfg: &Config, posts: &[Posted], vanilla_secs: &[f64]) {
             p.post_secs,
             p.recover_secs,
             p.scan_secs,
-            format!("{}c", p.scan_candidates)
+            p.scan_candidates
         );
         if !p.plain_secs.is_empty() {
             println!("{:<16} {} transfer(s) without data while the root waited", "", p.plain_secs.len());
@@ -546,7 +546,9 @@ fn print_transport(cfg: &Config, posts: &[Posted], vanilla_secs: &[f64]) {
         stddev(&all_carrier),
         all_carrier.len()
     );
-    println!("Carrier inputs per transaction are listed in <work>/<recipient>/scan/candidates.txt.");
+    println!("Scan: wall time of the recipient's walk over the chain via RPC (mostly fetching blocks from the");
+    println!("daemon), and the candidates it checked. Carrier inputs per transaction are listed in");
+    println!("<work>/<recipient>/scan/candidates.txt.");
     println!("Per-candidate check cost in isolation: cloakchain-scan bench.");
 }
 
