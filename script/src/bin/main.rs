@@ -561,6 +561,24 @@ fn fmt_mem_kb(kb: u64) -> String {
     fmt_bytes(kb as usize * 1024)
 }
 
+/// How many times each proof is verified; the reported time is the median.
+const VERIFY_RUNS: usize = 15;
+
+/// The median time of `VERIFY_RUNS` calls to `verify`, in ms, asserting every
+/// call accepts. One call alone is noisy: it also prepares the verifying key,
+/// and its pairings run on every core.
+fn median_verify_ms(mut verify: impl FnMut() -> bool) -> f64 {
+    let mut ms: Vec<f64> = (0..VERIFY_RUNS)
+        .map(|_| {
+            let t = Instant::now();
+            assert!(verify(), "the proof must verify");
+            t.elapsed().as_secs_f64() * 1000.0
+        })
+        .collect();
+    ms.sort_by(f64::total_cmp);
+    ms[VERIFY_RUNS / 2]
+}
+
 fn print_prove_table(stats: &[ProveStats]) {
     let w = 122;
     println!("\n{}", "=".repeat(w));
@@ -596,6 +614,7 @@ fn print_prove_table(stats: &[ProveStats]) {
     println!("{}", "-".repeat(w));
     println!("{:<28} {:>5} {:>7.1} s  {:>8.1} ms", "TOTAL", "", tp, tv);
     println!("{}", "=".repeat(w));
+    println!("  Verify: median of {VERIFY_RUNS} calls per proof.");
 }
 
 fn ark_serialize_bytes<T: ark_serialize::CanonicalSerialize>(v: &T) -> Vec<u8> {
@@ -946,10 +965,8 @@ fn prove_spend(
         let (proof, secs, mem) = prove_subprocess::<_, MNT4_753>("spend", &circuit);
         (proof, secs, mem, count_constraints(&circuit))
     };
-    let t = Instant::now();
-    assert!(cloakkchain_circuit_spend::verify(vk, &statement.public_inputs(), &proof).unwrap());
-    let verify_ms = t.elapsed().as_secs_f64() * 1000.0;
-    println!("  Proved in {prove_secs:.1}s, verified in {verify_ms:.1}ms.");
+    let verify_ms = median_verify_ms(|| cloakkchain_circuit_spend::verify(vk, &statement.public_inputs(), &proof).unwrap());
+    println!("  Proved in {prove_secs:.1}s, verified in {verify_ms:.1}ms (median of {VERIFY_RUNS}).");
 
     let commitments: Vec<Fr> = inputs.iter().map(Coin::commitment).collect();
     let (mut tx, session_key, recipients) = make_tx(
@@ -1010,10 +1027,9 @@ fn fold_window(
             let statement = circuit.statement().expect("every field is set");
             let constraints = count_constraints(&circuit);
             let (proof, prove_secs, peak_mem_kb) = prove_subprocess::<_, MNT4_753>("fold", &circuit);
-            let t = Instant::now();
-            assert!(cloakkchain_circuit_spend::verify(&keys.fold, &statement.public_inputs(), &proof).unwrap());
-            let verify_ms = t.elapsed().as_secs_f64() * 1000.0;
-            println!("  Folded in {prove_secs:.1}s, verified in {verify_ms:.1}ms.");
+            let verify_ms =
+                median_verify_ms(|| cloakkchain_circuit_spend::verify(&keys.fold, &statement.public_inputs(), &proof).unwrap());
+            println!("  Folded in {prove_secs:.1}s, verified in {verify_ms:.1}ms (median of {VERIFY_RUNS}).");
             stats.push(ProveStats {
                 name: format!("Fold copies {range}"),
                 board_size: history.len(),
@@ -1045,10 +1061,8 @@ fn wrap_spend(name: &str, keys: &Keys, proven: &Proven, history: &History, stats
     };
     let (proof, prove_secs, peak_mem_kb) = prove_subprocess::<_, MNT6_753>("wrap", &circuit);
     let chunks = cloakkchain_circuit_wrap::public_input_chunks(&public_inputs);
-    let t = Instant::now();
-    assert!(cloakkchain_circuit_wrap::verify(&keys.wrap, &chunks, &proof).unwrap());
-    let verify_ms = t.elapsed().as_secs_f64() * 1000.0;
-    println!("  Wrapped in {prove_secs:.1}s, verified in {verify_ms:.1}ms.");
+    let verify_ms = median_verify_ms(|| cloakkchain_circuit_wrap::verify(&keys.wrap, &chunks, &proof).unwrap());
+    println!("  Wrapped in {prove_secs:.1}s, verified in {verify_ms:.1}ms (median of {VERIFY_RUNS}).");
     stats.push(ProveStats {
         name: name.into(),
         board_size: history.len(),
