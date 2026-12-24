@@ -12,6 +12,8 @@ FROM ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac3
 
 ARG JOBS=4
 ENV DEBIAN_FRONTEND=noninteractive
+# Rootless Podman maps a single uid, so apt cannot drop to its sandbox user; harmless in Docker.
+RUN echo 'APT::Sandbox::User "root";' > /etc/apt/apt.conf.d/99sandbox-root
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential cmake pkg-config git curl ca-certificates python3 \
       libssl-dev libzmq3-dev libunbound-dev libsodium-dev libunwind8-dev liblzma-dev \
