@@ -91,7 +91,8 @@ The evaluated version is tagged `popets27-artifact-v2` in both repositories (clo
 - Public wallet: https://doi.org/10.5281/zenodo.25606939
 
 The cloakchain tag `popets27-artifact-v3` has the same code and harness as v2. It only adds
-documentation notes to this appendix and the README, and it pins the same Monero commit.
+documentation notes to this appendix and the README, and it pins the same Monero commit. It is
+archived at https://doi.org/10.5281/zenodo.25618060.
 
 The cloakchain archive does not contain the Monero fork (Zenodo's GitHub archives omit
 submodules); the fork is archived separately, as above.
