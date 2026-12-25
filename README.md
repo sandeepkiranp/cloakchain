@@ -26,11 +26,20 @@ It has two parts:
 ## Quick start
 
 ```sh
-git clone --recursive -b gm17-port https://github.com/sandeepkiranp/cloakchain.git
+git clone --recursive -b popets27-artifact-v3 https://github.com/sandeepkiranp/cloakchain.git
 cd cloakchain
-docker build -f artifact/Dockerfile -t cloakchain-artifact .
+docker build -f artifact/Dockerfile -t cloakchain-artifact \
+  --build-arg CLOAKCHAIN_COMMIT=$(git rev-parse --short HEAD) \
+  --build-arg MONERO_COMMIT=$(git -C monero rev-parse --short HEAD) .
 docker run --rm -it -v "$PWD/results:/artifact/results" cloakchain-artifact artifact/run.sh quick
 ```
+
+`quick` (about 20 minutes on 8 cores) skips the `grid` (all but 1-in/1-out), `copies`, `e2e1`
+and `gm17` stages, so `report.md` lists Table 1's other three shapes, Fig. 5's hidden-wallet
+bars, Table 2a and the GM17 check as `not run`. `full` (about 80 minutes) runs everything. Each
+run prints the commits it was built from: v2 is cloakchain `79ddd68` with Monero `b7e68d1d3`,
+and `0b72116` is the earlier v1. See the appendix's "Quick vs. full" and "Checking which version
+a run used".
 
 ## License
 

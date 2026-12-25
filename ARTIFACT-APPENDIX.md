@@ -90,13 +90,25 @@ The evaluated version is tagged `popets27-artifact-v2` in both repositories (clo
 - Hidden wallet and harness: https://doi.org/10.5281/zenodo.25606967
 - Public wallet: https://doi.org/10.5281/zenodo.25606939
 
+The cloakchain tag `popets27-artifact-v3` has the same code and harness as v2. It only adds
+documentation notes to this appendix and the README, and it pins the same Monero commit.
+
 The cloakchain archive does not contain the Monero fork (Zenodo's GitHub archives omit
 submodules); the fork is archived separately, as above.
+
+**Checking which version a run used.** Every run prints the commits the image was built from,
+at the top of the console output and in `results/<run>/machine.txt`. A v2 run prints
+`monero: b7e68d1d3` and `cloakchain: 79ddd68`. A v3 run prints the v3 commit instead, and
+`git diff --stat 79ddd68 popets27-artifact-v3` lists only `ARTIFACT-APPENDIX.md` and
+`README.md`. Commit `0b72116` is the first evaluated version (v1). Its quick run skips the
+`state` stage and measures each verification once, not as the median of 15 calls. If a run
+prints `0b72116` or `unknown`, rebuild the image from the tag with the two build arguments
+below.
 
 ### Set Up the Environment
 
 ```bash
-git clone --recursive -b popets27-artifact-v2 https://github.com/sandeepkiranp/cloakchain cloakchain
+git clone --recursive -b popets27-artifact-v3 https://github.com/sandeepkiranp/cloakchain cloakchain
 cd cloakchain
 git submodule update --init --recursive     # the Monero fork and its own submodules
 docker build -f artifact/Dockerfile -t cloakchain-artifact \
@@ -197,6 +209,19 @@ machine's speed (3.10x)". It also checks the paper's **relative claims**, which 
 machine: 2-in vs. 1-in generation time, the cost of a second output, and 50 and 100 vs. 1
 duplicate serial numbers. Verification is the median of 15 calls per proof; each call also
 prepares the verifying key, and its pairings use every core.
+**Quick vs. full.** The quick run skips four stages, and `report.md` lists their rows as
+`not run`. This is intended, not a failure:
+
+| Stage skipped in `quick` | Rows reported as `not run` |
+|---|---|
+| `grid` (only `grid1` runs) | Table 1 rows for 2-in/1-out, 1-in/2-out and 2-in/2-out; Fig. 5 hidden-wallet bars; the ratio rows 2-in vs. 1-in and the second output |
+| `copies` | Table 2a (1, 50 and 100 duplicates), fold peak memory, and the ratio rows for 50 and 100 vs. 1 |
+| `gm17` | "GM17 spend proof proved and verified" |
+| `e2e1` | none: the end-to-end row with 1-input carriers is simply absent, and Table 2b's 1-input carrier counts still come from `transport` |
+
+The quick run includes `state`: state per history slot, replay per slot and proving-key size. In
+v1, `state` ran only in the full run, so v1's quick report lists those rows as `not run` too.
+
 Single stages can be run as `artifact/run.sh <stage> ... report`; for the report to find their
 logs, pass the same directory with `-e RESULTS=/artifact/results/<dir>`.
 
@@ -268,7 +293,10 @@ logs, pass the same directory with `-e RESULTS=/artifact/results/<dir>`.
   exact on any machine. Times and memory reproduce within 5% only on hardware like the paper's
   (8-core AMD EPYC 9R14, 16 GB); on other machines they scale with CPU speed. The report then
   re-checks each time at the machine's own speed and checks the paper's ratios (see
-  Experiments).
+  Experiments). Verification depends on the core count as well as on clock speed, because its
+  pairings use every core. On a 4-core VM, expect roughly 1.5–2× the paper's verification
+  times. For example, a 4-core Intel Xeon VM measured 78.8 ms for the 1-in/1-out proof, against
+  44.5 ms on the paper's 8-core machine (1.77×). The report's verification slowdown absorbs this.
 - **Private regtest chain instead of a public test network.** The chain enforces Monero's mainnet
   consensus rules (hard fork v16: CLSAG over 16-member rings, Bulletproofs+), but blocks are mined
   on demand, so the experiments take minutes instead of hours. Network propagation is not part of
